@@ -1,0 +1,319 @@
+---
+title: "NLRP3 lead-SNP (rs139814109) carriage vs IL-1/IL-18 effector expression"
+author: "Jacob Westaway"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+## Rationale
+
+The NLRP3 lead SNP rs139814109 (p.Thr954Met) shows **no predicted structural
+effect** (AlphaMissense benign; residue distal to the NEK7/oligomerisation
+interfaces) and **NLRP3 itself is not differentially expressed**. The hypothesis
+is a *downstream* effect: carriage of the variant shifts expression of NLRP3
+inflammasome **effectors** (IL-1/IL-18 axis) rather than NLRP3 itself.
+
+Tests carrier vs non-carrier of the risk T allele against host RNA-seq expression of:
+ - DE hits (parasitaemia overlap): IL18R1, IL1RL2, PYCARD-AS1
+ - canonical NLRP3 effectors: IL1B, IL18, CASP1, PYCARD, GSDMD
+ - NLRP3 itself (negative control — expected NO genotype difference)
+
+Outputs (DE `pub_theme` style):
+ 1. effector expression by genotype, Wilcoxon p per gene
+ 2. the same, split by severity (Um/Sm)
+ 3. NLRP3 expression vs parasitaemia (scatter + trend)
+
+> **Sample linkage** uses the shared-short-ID concept from `eqtl_mapping/eQTL_custom.Rmd` §4, but
+> applied to the HOST genotype (that Rmd linked the *parasite* genotype, reduced by `_DK.*`). All
+> sources reduce to the short patient ID (e.g. PCM265): HOST Axiom IID `...WES..._<ID>.CEL` → ID
+> (matches the warpedLMM host pipeline + `host_plink_id` in `cs_qtl_metadata_foundation.tsv`);
+> RNA-seq → `studyid` via `full_meta_for_de.tsv`. Joined on that ID. §5 prints a match diagnostic.
+
+```{bash modules, eval=F}
+start_pbs_big_boy
+module load R/4.3.1
+module load plink
+export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+cd /g/data/pq84/malaria/Pk_trancsriptomics/outputs/analyses
+```
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(tidyverse)
+library(edgeR)
+run_pipeline <- FALSE   # set TRUE on Gadi
+```
+
+## Configuration
+
+```{r config}
+# ---- Genotype: the HOST axiom/imputed set (Axiom WES/.CEL IIDs; array-typed rs139814109) ----
+# NB on linkage: eQTL_custom.Rmd was PARASITE genotype (IIDs like PCM265_DKDN...), reduced by
+# stripping "_DK.*". The HOST genotype uses Axiom IIDs (...WES..._<SHORTID>.CEL) — confirmed in
+# cs_qtl_local/inputs/host_subset.fam and cs_qtl_metadata_foundation.tsv (host_plink_id). BOTH
+# reduce to the same short patient ID (e.g. PCM265), the universal key (= RNA-seq studyid). So we
+# use the HOST set + the WES/.CEL reduction (matches the warpedLMM host pipeline), not "_DK".
+GENO_BFILE   <- "/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g/combined_axiom_plus_imputed_clean"
+SNP_BP       <- 247444671                 # GRCh38. Verify: grep -w 247444671 <bfile>.bim
+GENO_OUTSTEM <- "nlrp3_genotype"
+
+# ---- Expression (from human_featurecounts_consensusDE.Rmd) ----
+counts_file <- "/g/data/pq84/malaria/Pk_trancsriptomics/smk_trinity_assembly_2/output/featurecounts_human/counts_matrix.txt"
+summary_file<- "/g/data/pq84/malaria/Pk_trancsriptomics/smk_trinity_assembly_2/output/featurecounts_human/counts_matrix.txt.summary"
+meta_file   <- "/g/data/pq84/malaria/Pk_trancsriptomics/outputs/analyses/full_meta_for_de.tsv"  # has sampleid + studyid + sevemal + parasitemia
+min_assignment_pct <- 20
+
+out_dir <- "/g/data/pq84/malaria/Pk_trancsriptomics/outputs/analyses/nlrp3_snp_effector_expression"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ---- Effector gene set (symbol primary; Ensembl fallback if matrix is ENSG-keyed) ----
+effectors <- tribble(
+  ~symbol,       ~ensembl,            ~class,
+  "IL18R1",      "ENSG00000115604",   "DE hit",
+  "IL1RL2",      "ENSG00000115598",   "DE hit",
+  "PYCARD-AS1",  NA,                  "DE hit",      # lncRNA; may be absent from annotation
+  "IL1B",        "ENSG00000125538",   "canonical",
+  "IL18",        "ENSG00000150782",   "canonical",
+  "CASP1",       "ENSG00000137752",   "canonical",
+  "PYCARD",      "ENSG00000103490",   "canonical",
+  "NLRP3",       "ENSG00000162711",   "control"
+)
+# NB: GSDMD dropped — it sits entirely at the logCPM floor (undetected) in this dataset.
+
+# ---- Style (DE workflow) ----
+pub_theme <- theme_classic(base_size = 14) +
+  theme(panel.grid = element_blank(), legend.position = "bottom",
+        text = element_text(color = "black", size = 14),
+        axis.title = element_text(size = 15, color = "black"),
+        axis.text = element_text(size = 13, color = "black"),
+        axis.line = element_line(color = "black", linewidth = 0.4),
+        axis.ticks = element_line(color = "black", linewidth = 0.4),
+        strip.text = element_text(size = 13, color = "black"),
+        legend.title = element_text(size = 14), legend.text = element_text(size = 13))
+geno_fill     <- c("Non-carrier" = "#414487", "Carrier" = "#f57d15")
+severity_fill <- c("Non-severe" = "#d44842", "Severe" = "#22a884")
+severity_lab  <- c("Um" = "Non-severe", "Sm" = "Severe")
+
+clean_sample_id <- function(x) {
+  x %>% basename() %>% str_remove("_Aligned.*") %>% str_remove("\\.txt$") %>%
+    str_remove("_HALF$") %>% str_remove("^ZS_")
+}
+```
+
+## 1. Extract the NLRP3 genotype (PLINK)
+
+Single-SNP additive recode (0/1/2 copies of A1). Extract by position to avoid
+SNP-ID naming differences; `--recode A` is unaffected by MAF, so the rare
+variant is retained.
+
+```{bash plink-extract, eval=F}
+GENO_BFILE="/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g/combined_axiom_plus_imputed_clean"
+# sanity: is the SNP present?
+grep -w 247444671 "${GENO_BFILE}.bim" || echo "WARNING: 247444671 not in bim — check build/position"
+
+plink --bfile "$GENO_BFILE" \
+      --chr 1 --from-bp 247444671 --to-bp 247444671 \
+      --recode A --keep-allele-order \
+      --out nlrp3_genotype
+head -1 nlrp3_genotype.raw | tr ' ' '\n' | tail -n +7   # SNP column (suffix = counted allele)
+```
+
+## 2. Genotype → carrier status, with the established `studyid` mapping
+
+```{r genotype, eval=run_pipeline}
+raw <- read_table(paste0(GENO_OUTSTEM, ".raw"), show_col_types = FALSE)
+snp_col <- setdiff(colnames(raw), c("FID","IID","PAT","MAT","SEX","PHENOTYPE"))
+stopifnot(length(snp_col) == 1)
+counted_allele <- str_extract(snp_col, "(?<=_).+$")
+message("SNP col: ", snp_col, " | counted allele = ", counted_allele,
+        " | (risk allele should be T)")
+
+# ---- HOST genotype IID -> short patient ID (= studyid), matching the warpedLMM host pipeline ----
+# Axiom IID e.g. 5515...WES12141A462_PCM265.CEL  ->  PCM265
+geno <- raw %>%
+  transmute(plink = IID, dosage = .data[[snp_col]]) %>%
+  filter(!grepl("ER|SR", plink)) %>%
+  mutate(studyid = plink %>% str_remove(".*WES") %>% str_remove("\\.CEL$") %>% str_remove(".*_")) %>%
+  mutate(carrier = case_when(dosage >= 1 ~ "Carrier", dosage == 0 ~ "Non-carrier", TRUE ~ NA_character_))
+
+geno_summary <- geno %>% filter(!is.na(dosage)) %>%
+  summarise(n = n(), n_carriers = sum(dosage >= 1),
+            n_het = sum(dosage == 1), n_hom_alt = sum(dosage == 2),
+            allele_freq = sum(dosage) / (2 * n))
+print(geno_summary); write_tsv(geno_summary, file.path(out_dir, "genotype_summary_full_set.tsv"))
+
+# ---- identity + frequency sanity (rs139814109 is low-frequency here: cohort MAF ≈ 0.06) ----
+if (!str_detect(snp_col, "rs139814109"))
+  stop("Extracted variant is not rs139814109: ", snp_col)
+if (geno_summary$allele_freq > 0.15)
+  warning(sprintf("MAF %.3f implausibly high for rs139814109 — check the variant/probe/position.",
+                  geno_summary$allele_freq))
+message(sprintf("rs139814109 cohort MAF = %.4f (n=%d, carriers=%d, hom-ALT=%d)  [expected ~0.06]",
+                geno_summary$allele_freq, geno_summary$n, geno_summary$n_carriers, geno_summary$n_hom_alt))
+```
+
+## 3. Expression → log-CPM for the effector genes
+
+```{r expression, eval=run_pipeline}
+raw_fc <- read.table(counts_file, header = TRUE, sep = "", comment.char = "#",
+                     fill = TRUE, check.names = FALSE, quote = "", stringsAsFactors = FALSE)
+annot_cols <- c("Geneid","Chr","Start","End","Strand","Length")
+sample_cols <- setdiff(colnames(raw_fc), annot_cols)
+counts <- as.matrix(raw_fc[, sample_cols]); rownames(counts) <- raw_fc$Geneid; mode(counts) <- "numeric"
+
+# assignment QC (match DE)
+smry <- read.table(summary_file, header = TRUE, sep = "", comment.char = "#",
+                   fill = TRUE, check.names = FALSE, quote = "", stringsAsFactors = FALSE)
+rownames(smry) <- smry[[1]]; smry[[1]] <- NULL
+assign_pct <- 100 * as.numeric(smry["Assigned", ]) /
+              (as.numeric(smry["Assigned", ]) + as.numeric(smry["Unassigned_NoFeatures", ]))
+keep <- colnames(smry)[!is.na(assign_pct) & assign_pct >= min_assignment_pct]
+counts <- counts[, intersect(colnames(counts), keep), drop = FALSE]
+
+logcpm <- edgeR::cpm(edgeR::calcNormFactors(edgeR::DGEList(counts = counts)), log = TRUE, prior.count = 1)
+
+rn <- rownames(logcpm); ens_keyed <- mean(str_detect(rn, "^ENSG")) > 0.5
+effectors <- effectors %>% mutate(matrix_id = if (ens_keyed) ensembl else symbol, found = matrix_id %in% rn)
+message("Matrix is ", if (ens_keyed) "ENSEMBL" else "SYMBOL", "-keyed.")
+print(effectors %>% select(symbol, class, matrix_id, found))
+if (any(!effectors$found)) warning("Missing: ", paste(effectors$symbol[!effectors$found], collapse = ", "))
+
+expr_long <- logcpm[effectors$matrix_id[effectors$found], , drop = FALSE] %>%
+  as.data.frame() %>% rownames_to_column("matrix_id") %>%
+  pivot_longer(-matrix_id, names_to = "sample_col", values_to = "logCPM") %>%
+  left_join(effectors %>% select(matrix_id, symbol, class), by = "matrix_id") %>%
+  mutate(sample_id = clean_sample_id(sample_col))
+```
+
+## 4. Sample metadata → `studyid` (expression side)
+
+```{r expr-meta, eval=run_pipeline}
+meta <- read.table(meta_file, header = TRUE, sep = "", fill = TRUE, comment.char = "",
+                   check.names = FALSE, quote = "", stringsAsFactors = FALSE) %>% as_tibble()
+names(meta) <- names(meta) %>% str_trim() %>% str_replace_all("\\s+","_") %>% str_to_lower()
+stopifnot("studyid" %in% names(meta))           # the shared linkage key (per eQTL_custom.Rmd §4)
+id_col <- if ("sampleid" %in% names(meta)) "sampleid" else "file"
+meta <- meta %>% mutate(sample_id = clean_sample_id(.data[[id_col]])) %>%
+  select(sample_id, studyid, sevemal, parasitemia, age, sex) %>% distinct()
+```
+
+## 5. Link genotype ↔ expression on `studyid`  (+ diagnostic)
+
+```{r linkage, eval=run_pipeline}
+linked <- expr_long %>%
+  left_join(meta, by = "sample_id") %>%                      # expression -> studyid
+  inner_join(geno %>% select(studyid, dosage, carrier), by = "studyid") %>%  # -> genotype
+  mutate(carrier = factor(carrier, levels = c("Non-carrier","Carrier")),
+         severity = recode(sevemal, !!!severity_lab),
+         log10_parasitemia = log10(as.numeric(parasitemia) + 1))
+
+n_expr <- n_distinct(expr_long$sample_id)
+n_link <- n_distinct(linked$sample_id)
+carrier_counts <- linked %>% distinct(sample_id, carrier) %>% count(carrier)
+message(sprintf("RNA-seq samples: %d | LINKED to genotype: %d", n_expr, n_link))
+print(carrier_counts); write_tsv(carrier_counts, file.path(out_dir, "linked_carrier_counts.tsv"))
+if (n_link < 0.5 * n_expr) warning("Low match rate — inspect studyid on both sides.")
+
+# ---- carrier-rate context: RNA-seq (cases) vs full genotyped cohort, and by severity ----
+# The RNA-seq cohort is malaria cases; if rs139814109 is a true risk allele it should be
+# enriched vs the full case+control genotype set (full-cohort MAF ≈ 0.06 -> ~12% carriers).
+full_rate   <- geno_summary$n_carriers / geno_summary$n
+linked_rate <- linked %>% distinct(studyid, dosage) %>%
+  summarise(r = mean(dosage >= 1, na.rm = TRUE)) %>% pull(r)
+message(sprintf("Carrier rate — full genotyped cohort: %.1f%% | RNA-seq linked: %.1f%%",
+                100 * full_rate, 100 * linked_rate))
+linked %>% distinct(studyid, carrier, severity) %>% filter(!is.na(severity)) %>%
+  count(severity, carrier) %>% print()
+
+# Power note: if 'Carrier' n is single-digit, boxplots are illustrative and the
+# Wilcoxon tests are exploratory only. The additive-dosage eQTL is the fallback.
+```
+
+## 6. Plot 1 — effector expression by genotype
+
+```{r plot-genotype, eval=run_pipeline}
+linked_geno <- linked %>% filter(!is.na(carrier))            # drop NA-genotype samples
+gene_levels <- effectors$symbol[effectors$symbol %in% linked_geno$symbol]
+linked_geno <- linked_geno %>% mutate(symbol = factor(symbol, levels = gene_levels))
+
+# n per genotype group (constant across genes) -> axis labels
+n_geno <- linked_geno %>% distinct(studyid, carrier) %>% count(carrier)
+x_labs <- setNames(sprintf("%s\n(n=%d)", n_geno$carrier, n_geno$n), as.character(n_geno$carrier))
+
+wilcox_p <- linked_geno %>% group_by(symbol) %>%
+  summarise(p = tryCatch(wilcox.test(logCPM ~ carrier)$p.value, error = function(e) NA_real_),
+            .groups = "drop") %>%
+  mutate(label = ifelse(is.na(p), "NA", paste0("p = ", signif(p, 2))),
+         symbol = factor(symbol, levels = gene_levels))
+write_tsv(wilcox_p, file.path(out_dir, "wilcoxon_genotype_by_gene.tsv"))
+
+p1 <- ggplot(linked_geno, aes(carrier, logCPM, fill = carrier)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.7, width = 0.6) +
+  geom_jitter(width = 0.15, height = 0, alpha = 0.5, size = 1.2) +
+  # label inside panel top (y=Inf), pushed down clear of the facet strip
+  geom_text(data = wilcox_p, aes(x = 1.5, y = Inf, label = label),
+            inherit.aes = FALSE, size = 4, vjust = 1.4) +
+  facet_wrap(~ symbol, scales = "free_y") +
+  scale_x_discrete(labels = x_labs) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +   # headroom for the p label
+  scale_fill_manual(name = NULL, values = geno_fill) +
+  labs(x = NULL, y = "Expression (log2 CPM)") +
+  pub_theme + theme(legend.position = "none")
+ggsave(file.path(out_dir, "effectors_by_genotype.png"), p1, width = 11, height = 7.5, dpi = 300)
+p1
+```
+
+## 7. Plot 2 — by genotype, split by severity
+
+```{r plot-genotype-severity, eval=run_pipeline}
+linked_sev <- linked %>% filter(!is.na(carrier), !is.na(severity)) %>%
+  mutate(symbol = factor(symbol, levels = gene_levels))
+
+wilcox_p_sev <- linked_sev %>% group_by(symbol, severity) %>%
+  summarise(p = tryCatch(wilcox.test(logCPM ~ carrier)$p.value, error = function(e) NA_real_),
+            .groups = "drop") %>%
+  mutate(label = ifelse(is.na(p), "NA", paste0("p=", signif(p, 2))),
+         symbol = factor(symbol, levels = gene_levels))
+write_tsv(wilcox_p_sev, file.path(out_dir, "wilcoxon_genotype_by_gene_severity.tsv"))
+
+p2 <- ggplot(linked_sev, aes(carrier, logCPM, fill = carrier)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.7, width = 0.6) +
+  geom_jitter(width = 0.15, height = 0, alpha = 0.5, size = 1.1) +
+  geom_text(data = wilcox_p_sev, aes(x = 1.5, y = Inf, label = label),
+            inherit.aes = FALSE, size = 3.3, vjust = 1.4) +
+  facet_grid(symbol ~ severity, scales = "free_y") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.18))) +
+  scale_fill_manual(name = NULL, values = geno_fill) +
+  labs(x = NULL, y = "Expression (log2 CPM)") +
+  pub_theme + theme(legend.position = "none")
+ggsave(file.path(out_dir, "effectors_by_genotype_severity.png"), p2, width = 8, height = 13, dpi = 300, limitsize = FALSE)
+p2
+```
+
+## 8. Plot 3 — NLRP3 expression vs parasitaemia
+
+```{r plot-nlrp3-parasitemia, eval=run_pipeline}
+nlrp3_df <- linked %>% filter(symbol == "NLRP3", !is.na(log10_parasitemia))
+sp <- suppressWarnings(cor.test(nlrp3_df$logCPM, nlrp3_df$log10_parasitemia, method = "spearman"))
+anno <- sprintf("Spearman rho = %.2f, p = %.2g", unname(sp$estimate), sp$p.value)
+
+p3 <- ggplot(nlrp3_df, aes(log10_parasitemia, logCPM)) +
+  geom_point(aes(color = severity), size = 2, alpha = 0.85) +
+  geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 0.6) +
+  scale_color_manual(name = "Severity", values = severity_fill, na.value = "grey60") +
+  annotate("text", x = -Inf, y = Inf, label = anno, hjust = -0.05, vjust = 1.5, size = 4) +
+  labs(x = "log10(parasitaemia + 1)", y = "NLRP3 expression (log2 CPM)") +
+  pub_theme
+ggsave(file.path(out_dir, "nlrp3_expression_vs_parasitemia.png"), p3, width = 6.5, height = 5, dpi = 300)
+p3
+```
+
+## 9. Session info
+
+```{r session-info}
+sessionInfo()
+```

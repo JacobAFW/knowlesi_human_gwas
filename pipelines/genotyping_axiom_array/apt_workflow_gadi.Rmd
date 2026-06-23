@@ -1,0 +1,567 @@
+---
+title: "APT Workflow for Axiom Array"
+author: "Jacob Westaway"
+date: "Last updated on `r Sys.Date()`"
+output:
+  pdf_document:
+    toc: yes
+    toc_depth: 1
+  html_document:
+    df_print: paged
+    toc: yes
+header-includes:
+  \usepackage{float}
+  \floatplacement{figure}{H}
+---
+
+
+Best practices genotyping workflow
+
+# Set up paths 
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array
+
+module load R/4.3.1 
+export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/malaria/bin/apt_2.11.8_linux_64_x86_binaries/bin
+OUTDIR="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir"
+AXIOM_LIB_PATH="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data"
+ORIGINAL_CEL_FILES="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/cel_files.txt"
+```
+
+# Step 1. Generate the sample Dish QC values
+Before performing genotyping analysis on any samples, the quality of each individual sample should be determined. Outlier samples can be identified using Dish QC (DQC) and sample QC call rate. DQC values are produced by the program apt-geno-qc.
+
+AXIOM_LIB_PATH is the path to the Axiom_PMDA.r7 library folder.
+ORIGINAL_CEL_FILES is the path to a text file with the header “cel_files” and each subsequent row a path to each CEL file to process.
+OUTDIR is the path to the save location for all output for this vignette.
+
+```{bash,eval=F}
+apt-geno-qc-axiom \
+    --analysis-files-path $AXIOM_LIB_PATH \
+    --arg-file $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.apt-geno-qc.AxiomQC1.xml \
+    --cel-files $ORIGINAL_CEL_FILES \
+    --out-file $OUTDIR/QC/apt-geno-qc.report.txt \
+    --log-file $OUTDIR/QC/apt-geno-qc.log
+```
+
+The generated report file apt-geno-qc.report.txt contains QC metrics to measure the data quality of each CEL file. Samples with a DQC value less than the DQC threshold of 0.82 should be excluded from next steps.
+
+## Identify samples that fall < 0.82 DQC
+
+R
+
+```{R,eval=F}
+library(tidyverse)
+library(janitor)
+
+read.table("outdir/QC/apt-geno-qc.report.txt") %>% 
+    row_to_names(1) %>% 
+    mutate(axiom_dishqc_DQC = as.numeric(axiom_dishqc_DQC)) %>% 
+    filter(axiom_dishqc_DQC < 0.82) %>% 
+    select(cel_files) %>%
+    write_tsv("outdir/QC/samples_below_DQC.tsv", col_names = FALSE) 
+```
+
+**Lose 8 samples**
+
+# Step 2. Remove samples with low sample QC call rate
+To identify samples with low QC call rate, run genotyping using the program apt-genotype-axiom on probesets in "Step1" probeset list, which is a small list of previously wet-lab tested working probesets.
+
+CEL_LIST_INLIERS_1 is the path to a text file with the header "cel_files" and each subsequent row a path to each CEL file that meets the DQC threshold from the previous step.
+
+## Subset ORIGINAL_CEL_FILES to generate CEL_LIST_INLIERS_1 usign tsv generated above
+
+```{bash,eval=F}
+grep -v -f outdir/QC/samples_below_DQC.tsv $ORIGINAL_CEL_FILES > outdir/QC/cel_files_passing_dqc.txt
+CEL_LIST_INLIERS_1="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/QC/cel_files_passing_dqc.txt"
+```
+
+```{bash,eval=F}
+apt-genotype-axiom \
+    --analysis-files-path $AXIOM_LIB_PATH \
+    --arg-file $AXIOM_LIB_PATH/Axiom_Pk_mal_96orMore_Step1.r1.apt-genotype-axiom.AxiomGT1.apt2.xml \
+    --cel-files $CEL_LIST_INLIERS_1 \
+    --table-output false \
+    --out-dir $OUTDIR/QC \
+    --log-file $OUTDIR/QC/apt-genotype-axiom.log
+```
+
+
+## Identify samples with a call rate < 0.97
+
+R
+
+```{R,eval=F}
+library(tidyverse)
+library(janitor)
+
+read.table("outdir/QC/AxiomGT1.report.txt", skip = 2351) %>% 
+    row_to_names(1) %>% 
+    mutate(call_rate = as.numeric(call_rate)) %>% 
+    filter(call_rate < 97) %>% 
+    select(cel_files) %>%
+    write_tsv("outdir/QC/samples_below_call_rate.tsv", col_names = FALSE) 
+```
+
+**Lose 6 samples**
+
+Notes on the QC genotyping step:
+
+As of APT 2.11.3, dual-channel-normalization parameter is true by default, and so does not need to be specified.
+Samples with a call rate less than 0.97 (97%) should be excluded from the next step. The per-sample call_rate is reported out in the AxiomGT1.report.txt file.
+
+# Step 3. Generate summary signals for all probesets
+After excluding all samples with low QC call rate from Step2, re-run the genotyping engine on all probesets. Note that only summary signals will be created. Summary signals are used as input for the later copy number analysis step.
+
+CEL_LIST_INLIERS_2 is the path to a text file with the header “cel_files” and each subsequent row a path to each CEL file, which should all pass the DQC threshold and the QC call_rate threshold from the previous two steps.
+
+## Subset CEL_LIST_INLIERS_1 to generate CEL_LIST_INLIERS_2 usign tsv generated above
+
+```{bash,eval=F}
+grep -v -f outdir/QC/samples_below_call_rate.tsv $CEL_LIST_INLIERS_1 > outdir/QC/cel_files_passing_call_rate.txt
+CEL_LIST_INLIERS_2="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/QC/cel_files_passing_call_rate.txt"
+```
+
+```{bash,eval=F}
+apt-genotype-axiom \
+    --analysis-files-path $AXIOM_LIB_PATH \
+    --arg-file $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.apt-genotype-axiom.AxiomCN_PS1.apt2.xml \
+    --cel-files $CEL_LIST_INLIERS_2 \
+    --out-dir $OUTDIR/CN_input \
+    --log-file $OUTDIR/CN_input/apt-genotype-axiom.log
+```
+
+# Step 4. Run the copy number analysis
+## Need to generate cn_models file - not in vignette
+
+```{bash,eval=F}
+apt-copynumber-axiom-ref \
+  --analysis-files-path $AXIOM_LIB_PATH \
+  --arg-file $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.apt-copynumber-axiom-ref.AxiomCNref.apt2.xml \
+  --apt-axiom-cnv-node:annotation-file $AXIOM_LIB_PATH/Axiom_Pk_mal.na36.r1.a1.annot.db \
+  --cel-files $CEL_LIST_INLIERS_2 \
+  --out-dir $OUTDIR/CN_input \
+  --log-file $OUTDIR/apt-copynumber-axiom-ref.log \
+  --new-reference-file $OUTDIR/CN_input/Axiom_Pk_mal.r1.cn_models
+```
+
+## Step 4 as seen in the vigentte
+apt-copynumber-axiom-cnvmix does fixed region copy number analysis. If a sample does not pass both mapd-max and waviness-sd-max, no copy number results are reported for that sample.
+
+```{R,eval=F}
+apt-copynumber-axiom-cnvmix \
+    --analysis-files-path $AXIOM_LIB_PATH \
+    --arg-file $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.apt-copynumber-axiom-cnvmix.AxiomCNVmix.apt2.xml \
+    --reference-file $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.cn_models_template \
+    --mapd-max 0.35 \
+    --waviness-sd-max 0.1 \
+    --summary-file $OUTDIR/CN_input/AxiomGT1.summary.a5 \
+    --report-file $OUTDIR/CN_input/AxiomGT1.report.txt \
+    --out-dir $OUTDIR/CN \
+    --log-file $OUTDIR/CN/apt-copynumber-axiom.log
+```
+
+Notes on copy number analysis step:
+
+reference-file must be supplied with a full path, after arg-file.
+Can delete the input AxiomGT1.summary.a5 file once entire workflow successfully completes.
+
+# Step 5. Genotyping
+This step uses the copy number calls from the previous step to guide genotyping.
+
+```{bash,eval=F}
+apt-genotype-axiom \
+    --copynumber-probeset-calls-file $OUTDIR/CN/AxiomCNVMix.cnpscalls.txt \
+    --analysis-files-path $AXIOM_LIB_PATH \
+    --arg-file $AXIOM_LIB_PATH/Axiom_Pk_mal_96orMore_Step2.r1.apt-genotype-axiom.mm.SnpSpecificPriors.AxiomGT1.apt2.xml \
+    --cel-files $CEL_LIST_INLIERS_2 \
+    --out-dir $OUTDIR/genotypes \
+    --batch-folder $OUTDIR/genotypes \
+    --genotyping-node:snp-posteriors-output true \
+    --multi-genotyping-node:multi-posteriors-output true \
+    --allele-summaries true \
+    --summary-a5-output true \
+    --artifact-reduction-output-trustcheck true \
+    --do-rare-het-adjustment true \
+    --max-rare-het-count 3 \
+    --gc-channel-sci-threshold 0.39 \
+    --at-channel-sci-threshold 0.39 \
+    --major-hom-relative-min-percent 80 \
+    --major-hom-absolute-min-thresh 15 \
+    --@low-sdDist-minor-cutoff-1 1.5 \
+    --@high-sdDist-minor-cutoff-1 250 \
+    --@low-sdDist-major-cutoff-1 -9.25 \
+    --@high-sdDist-major-cutoff-1 0 \
+    --@low-sdDist-minor-cutoff-2 1.5 \
+    --@high-sdDist-minor-cutoff-2 250 \
+    --@low-sdDist-major-cutoff-2 -9.25 \
+    --@high-sdDist-major-cutoff-2 0 \
+    --@low-sdDist-minor-cutoff-3 4 \
+    --@high-sdDist-minor-cutoff-3 32.5 \
+    --@low-sdDist-major-cutoff-3 -4 \
+    --@high-sdDist-major-cutoff-3 -0.5 \
+    --@low-sdDist-minor-cutoff-4 -10 \
+    --@high-sdDist-minor-cutoff-4 5000 \
+    --@low-sdDist-major-cutoff-4 -100 \
+    --@high-sdDist-major-cutoff-4 5000 \
+    --log-file $OUTDIR/genotypes/apt-genotype-axiom.log
+```
+
+Notes on genotyping step:
+
+Not using --write-models, because it overwrites biallelic posteriors with temporary file from multiallelic genotyping.
+As of APT 2.11.8, multiplate normalization in later steps uses the summaries file and is more efficient with HDF5 format, so --allele-summaries true and --summary-a5-output true.
+The AxiomGT1.trustcheck.txt file is useful for later multiplate normalization steps to adapt to array artifacts. Since the file called by arg-file in this example includes artifact-reduction-trustcheck true, also setting --artifact-reduction-output-trustcheck true.
+As of APT 2.11.3, do-rare-het-adjustment and associated later parameters are supported. If do-rare-het-adjustment is true, then additional QC tests are applied to heterozygous calls for some probesets where the count of initial heterozygous calls is between 1 and max-rare-het-count. If a tested heterozygous call does not pass QC, then it will be changed to NoCall. The setting do-rare-het-adjustment true is recommended for human arrays for analysis batches of at least 90 samples. Since Axiom_PMDA.r7 library package doesn’t include the do-rare-het-adjustment and associated parameters, they have been added to this analysis step.
+As of APT 2.11.3, dual-channel-normalization parameter is true by default, and so does not need to be specified.
+
+# Step 6. Generate SNP QC metrics
+This step generates SNP QC metrics for each probeset. Example below uses --batch-folder input instead of slower --call-file and --summary-file inputs.
+
+```{bash,eval=F}
+ps-metrics \
+    --posterior-file $OUTDIR/genotypes/AxiomGT1.snp-posteriors.txt \
+    --multi-posterior-file $OUTDIR/genotypes/AxiomGT1.snp-posteriors.multi.txt \
+    --batch-folder $OUTDIR/genotypes \
+    --report-file $OUTDIR/genotypes/AxiomGT1.report.txt \
+    --special-snps $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.specialSNPs \
+    --use-multi-allele true \
+    --y-restrict 0.2 \
+    --min-genotype-freq-samples 20 \
+    --metrics-file $OUTDIR/SNPolisher/metrics.txt \
+    --multi-metrics-file $OUTDIR/SNPolisher/metrics.multi.txt \
+    --log-file $OUTDIR/SNPolisher/ps_metrics.log
+```
+
+# Step 7. Run SNP classification
+This step uses the SNP QC metrics from the previous step to classify each probeset.
+
+```{bash,eval=F}
+ps-classification \
+    --metrics-file $OUTDIR/SNPolisher/metrics.txt \
+    --multi-metrics-file $OUTDIR/SNPolisher/metrics.multi.txt \
+    --ps2snp-file $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.ps2multisnp_map.ps \
+    --species-type Human \
+    --cr-cutoff 95 \
+    --fld-cutoff 3.6 \
+    --het-so-cutoff -0.1 \
+    --het-so-XChr-cutoff -0.1 \
+    --het-so-otv-cutoff -0.3 \
+    --hom-ro-1-cutoff 0.6 \
+    --hom-ro-2-cutoff 0.3 \
+    --hom-ro-3-cutoff -0.9 \
+    --hom-ro true \
+    --num-minor-allele-cutoff 2 \
+    --hom-ro-hap-1-cutoff 0.1 \
+    --hom-ro-hap-1-XChr-cutoff 0.1 \
+    --hom-ro-hap-1-MTChr-cutoff 0.4 \
+    --hom-ro-hap-2-cutoff -0.9 \
+    --hom-ro-hap-2-XChr-cutoff 0.05 \
+    --hom-ro-hap-2-MTChr-cutoff 0.2 \
+    --hom-hap-X-cutoff -1 \
+    --hom-hap-Y-lower-cutoff 1 \
+    --hom-hap-Y-upper-cutoff 1 \
+    --CN0-hap-X-cutoff -1 \
+    --CN0-hap-Y-cutoff -1 \
+    --CN0-dip-X-cutoff -1 \
+    --CN0-dip-Y-cutoff -1 \
+    --aaf-XChr-cut 0.36 \
+    --fld-XChr-cut 4 \
+    --homfld-XChr-cut 6.5 \
+    --homfld-YChr-cut 6.5 \
+    --min-YChr-samples-cut 5 \
+    --priority-order PolyHighResolution,NoMinorHom,MonoHighResolution,OTV,UnexpectedGenotypeFreq,CallRateBelowThreshold,Other,OtherMA \
+    --recommended PolyHighResolution,NoMinorHom,MonoHighResolution,Hemizygous \
+    --genotype-p-value-cutoff 0.000001 \
+    --hom-mma-cutoff 8.5 \
+    --fld-ma-cutoff 4.2 \
+    --fld-ma-2-cutoff 4.2 \
+    --min-fld-ma-cutoff 3.2 \
+    --min-fld-ma-2-cutoff 3.2 \
+    --het-so-ma-2-cutoff -0.2 \
+    --hom-ro-ma-cutoff 0.2 \
+    --hom-ro-ma-2-cutoff 0.3 \
+    --hom-ro-ma-1-cutoff 0.3 \
+    --priority-order-multi-allele PolyHighResolution,NoMinorHom,MonoHighResolution,Hemizygous,UnexpectedGenotypeFreq,CallRateBelowThreshold,Other,OtherMA \
+    --best-cr-ma-cutoff 90.0 \
+    --use-multi-allele true \
+    --output-dir $OUTDIR/SNPolisher \
+    --log-file $OUTDIR/SNPolisher/ps_classification.log
+```
+
+# Step 8. MPN signal summarization
+Multiplate normalization (MPN) is an optional set of steps applied after the first round of genotyping and SNP QC. Multiplate normalization corrects for between-plate effects by adjusting the signals for some probesets for entire plates. Multiplate normalization can improve genotyping call rate, accuracy, and the number of probesets that pass SNP QC. Multiplate normalization is recommended for multiple plate genotyping analysis.
+
+This step first checks if the data is appropriate for multiplate normalization. Using the vignette parameters, the data must have:
+
+at least two plates or two scans of one plate with at least eight samples each
+at least one biallelic, non-rare-het adjusted probeset whose SNP QC ConversionType is one of: CallRateBelowThreshold, OTV, UnexpectedGenotypeFreq, Other.
+If this data is not appropriate for multiplate normalization, then the workflow will stop in the next step. If this data is appropriate for multiplate normalization, then candidate probesets have their summary signals adjusted in a new PlateNorm.summary.a5 file.
+
+If multiplate normalization in later steps updates the genotypes for at least one probeset, an updated Ps.performance.txt file is created, overwriting the original file. The original Ps.performance.txt from previous step is an input for this workflow step. For traceability, the vignette makes a backup of the original Ps.performance.txt and uses the backup as input for this step.
+
+```{bash,eval=F}
+cp $OUTDIR/SNPolisher/Ps.performance.txt $OUTDIR/SNPolisher/Ps.performance.txt.bak
+apt2-summary-plate-norm \
+    --input-summary-file $OUTDIR/genotypes/AxiomGT1.summary.a5 \
+    --plate-map-file $OUTDIR/genotypes/AxiomGT1.report.txt \
+    --rare-het-report-file $OUTDIR/genotypes/AxiomGT1.rare_het.report.txt \
+    --ps-performance-file $OUTDIR/SNPolisher/Ps.performance.txt.bak \
+    --out-dir $OUTDIR/PlateNorm \
+    --analysis-name PlateNorm \
+    --exclude-multisnp-biallele false \
+    --log-file $OUTDIR/PlateNorm/apt2-summary-plate-norm.log
+```
+
+Notes on multiplate signal summarization:
+
+plate-map-file is used to group samples by plate.
+ps-performance-file, rare-het-report-file, and exclude-multisnp-biallele are used to identify candidate probesets for per-plate signal adjustment and regenotyping.
+
+# Step 9. MPN first early stopping point
+This step ends the workflow now if no probesets are candidates for multiplate normalization. The original genotype results are not changed.
+
+```{bash,eval=F}
+file=$OUTDIR/PlateNorm/PlateNorm.norm.ps
+if ! [ -f $file ]; then
+    echo 'PlateNorm.norm.ps does not exist. Exit the script.' 
+    exit 1
+fi
+```
+
+# Step 10. MPN genotyping
+This step genotypes the multiplate normalized probesets.
+
+```{bash,eval=F}
+apt-summary-genotype-axiom \
+    --analysis-files-path $AXIOM_LIB_PATH \
+    --arg-file $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.apt-summary-genotype-axiom.PlateNorm.apt2.xml \
+    --analysis-name PlateNorm \
+    --summary-a5-input-file $OUTDIR/PlateNorm/PlateNorm.summary.a5 \
+    --probeset-ids $OUTDIR/PlateNorm/PlateNorm.norm.ps \
+    --gender-file $OUTDIR/genotypes/AxiomGT1.report.txt \
+    --artifact-reduction-trustcheck-file $OUTDIR/genotypes/AxiomGT1.trustcheck.txt \
+    --copynumber-probeset-calls-file $OUTDIR/CN/AxiomCNVMix.cnpscalls.txt \
+    --out-dir $OUTDIR/PlateNorm \
+    --batch-folder $OUTDIR/PlateNorm \
+    --genotyping-node:snp-posteriors-output true \
+    --log-file $OUTDIR/PlateNorm/apt-summary-genotype-axiom.log
+```
+
+Notes on the MPN genotyping step:
+
+Since the starting point is not CEL files, a different genotyping engine is used than in step 5.
+Refer to Make PlateNorm.apt2.xml if the file used with arg-file parameter is not available.
+
+# Step 11. MPN generate SNP QC metrics
+SNP QC determines which regenotyped probesets are appropriate for use. This step generates SNP QC metrics for each multiplate normalized probeset.
+
+```{bash,eval=F}
+ps-metrics \
+    --posterior-file $OUTDIR/PlateNorm/PlateNorm.snp-posteriors.txt \
+    --batch-folder $OUTDIR/PlateNorm \
+    --report-file $OUTDIR/PlateNorm/PlateNorm.report.txt \
+    --special-snps $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.specialSNPs \
+    --y-restrict 0.2 \
+    --min-genotype-freq-samples 20 \
+    --metrics-file $OUTDIR/PlateNorm/SNPolisher/metrics.txt \
+    --log-file $OUTDIR/PlateNorm/SNPolisher/ps_metrics.log
+```
+
+# Step 12. MPN SNP classification
+This step uses the SNP QC metrics from the previous step to classify each probeset. Compared with the step 7 classification run, this step must not include the ps2snp-file parameter and uses a larger threshold for both fld-cutoff and fld-XChr-cut. Since the previous step did not create a multi-metrics-file, this step does not include multi-metrics-file or use-multi-allele parameters.
+
+```{bash,eval=F}
+ps-classification \
+    --metrics-file $OUTDIR/PlateNorm/SNPolisher/metrics.txt \
+    --species-type Human \
+    --cr-cutoff 95 \
+    --fld-cutoff 4.9 \
+    --het-so-cutoff -0.1 \
+    --het-so-XChr-cutoff -0.1 \
+    --het-so-otv-cutoff -0.3 \
+    --hom-ro-1-cutoff 0.6 \
+    --hom-ro-2-cutoff 0.3 \
+    --hom-ro-3-cutoff -0.9 \
+    --hom-ro true \
+    --num-minor-allele-cutoff 2 \
+    --hom-ro-hap-1-cutoff 0.1 \
+    --hom-ro-hap-1-XChr-cutoff 0.1 \
+    --hom-ro-hap-1-MTChr-cutoff 0.4 \
+    --hom-ro-hap-2-cutoff -0.9 \
+    --hom-ro-hap-2-XChr-cutoff 0.05 \
+    --hom-ro-hap-2-MTChr-cutoff 0.2 \
+    --hom-hap-X-cutoff -1 \
+    --hom-hap-Y-lower-cutoff 1 \
+    --hom-hap-Y-upper-cutoff 1 \
+    --CN0-hap-X-cutoff -1 \
+    --CN0-hap-Y-cutoff -1 \
+    --CN0-dip-X-cutoff -1 \
+    --CN0-dip-Y-cutoff -1 \
+    --aaf-XChr-cut 0.36 \
+    --fld-XChr-cut 4.9 \
+    --homfld-XChr-cut 6.5 \
+    --homfld-YChr-cut 6.5 \
+    --min-YChr-samples-cut 5 \
+    --priority-order PolyHighResolution,NoMinorHom,MonoHighResolution,OTV,UnexpectedGenotypeFreq,CallRateBelowThreshold,Other,OtherMA \
+    --recommended PolyHighResolution,NoMinorHom,MonoHighResolution,Hemizygous \
+    --genotype-p-value-cutoff 0.000001 \
+    --hom-mma-cutoff 8.5 \
+    --fld-ma-cutoff 4.2 \
+    --fld-ma-2-cutoff 4.2 \
+    --min-fld-ma-cutoff 3.2 \
+    --min-fld-ma-2-cutoff 3.2 \
+    --het-so-ma-2-cutoff -0.2 \
+    --hom-ro-ma-cutoff 0.2 \
+    --hom-ro-ma-2-cutoff 0.3 \
+    --hom-ro-ma-1-cutoff 0.3 \
+    --priority-order-multi-allele PolyHighResolution,NoMinorHom,MonoHighResolution,Hemizygous,UnexpectedGenotypeFreq,CallRateBelowThreshold,Other,OtherMA \
+    --best-cr-ma-cutoff 90.0 \
+    --output-dir $OUTDIR/PlateNorm/SNPolisher \
+    --log-file $OUTDIR/PlateNorm/SNPolisher/ps_classification.log
+```
+
+# Step 13. MPN second early stopping point
+This step ends the workflow now if no regenotyped probesets pass SNP QC. The original genotype results are not changed.
+
+```{bash,eval=F}
+file=$OUTDIR/PlateNorm/SNPolisher/Recommended.ps
+if ! [ -f $file ]; then
+    echo 'PlateNorm Recommended.ps does not exist. Exit the script.'
+    exit 1
+fi
+```
+
+# Step 14. MPN update original genotype results
+This step merges the multiplate normalization genotype results for recommended probesets into the main genotype results folder.
+
+```{bash,eval=F}
+ps-update \
+    --special-snps $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.specialSNPs \
+    --main-gt-dir $OUTDIR/genotypes \
+    --main-analysis-name AxiomGT1 \
+    --main-metrics-file $OUTDIR/SNPolisher/metrics.txt \
+    --supplemental-gt-dir $OUTDIR/PlateNorm \
+    --supplemental-analysis-name PlateNorm \
+    --supplemental-metrics-file $OUTDIR/PlateNorm/SNPolisher/metrics.txt \
+    --probeset-ids $OUTDIR/PlateNorm/SNPolisher/Recommended.ps \
+    --full-backup false \
+    --log-file $OUTDIR/ps-update.log
+```
+
+Notes on MPN update of original genotypes:
+
+Since this example does not include out-gt-dir or out-ps-metrics-dir pointing to a new folder, results in the supplemental 'PlateNorm' folders are merged into the main folder files. When ps-update merges results into the main folders, it makes a backup of the original results. Since --full-backup false, a small backup is made when possible, containing the original results for only the probesets that are later updated.
+The 'AxiomAnalysisSuiteData' folder will not be updated unless it is a subfolder of main-gt-dir.
+Refer to the log file for the list of files that are updated.
+
+# Step 15. Update SNP classification
+The final step of this workflow uses the updated SNP QC metrics from the previous step to do final classification of all probesets. The parameters are the same as in step 7 except for the name of the new log file. The step 7 Ps.performance.txt file was backed up in step 8. Additional step 7 outputs are renamed now so that ps-classification does not overwrite existing files.
+
+```{bash,eval=F}
+# Rename .ps files to .ps.bak
+sources=( $OUTDIR/SNPolisher/*.ps )
+for file in "${sources[@]}"; do
+    mv "$file" "${file%. *}.bak"
+done
+```
+
+```{bash,eval=F}
+ps-classification \
+    --metrics-file $OUTDIR/SNPolisher/metrics.txt \
+    --multi-metrics-file $OUTDIR/SNPolisher/metrics.multi.txt \
+    --ps2snp-file $AXIOM_LIB_PATH/Axiom_Pk_mal.r1.ps2multisnp_map.ps \
+    --species-type Human \
+    --cr-cutoff 95 \
+    --fld-cutoff 3.6 \
+    --het-so-cutoff -0.1 \
+    --het-so-XChr-cutoff -0.1 \
+    --het-so-otv-cutoff -0.3 \
+    --hom-ro-1-cutoff 0.6 \
+    --hom-ro-2-cutoff 0.3 \
+    --hom-ro-3-cutoff -0.9 \
+    --hom-ro true \
+    --num-minor-allele-cutoff 2 \
+    --hom-ro-hap-1-cutoff 0.1 \
+    --hom-ro-hap-1-XChr-cutoff 0.1 \
+    --hom-ro-hap-1-MTChr-cutoff 0.4 \
+    --hom-ro-hap-2-cutoff -0.9 \
+    --hom-ro-hap-2-XChr-cutoff 0.05 \
+    --hom-ro-hap-2-MTChr-cutoff 0.2 \
+    --hom-hap-X-cutoff -1 \
+    --hom-hap-Y-lower-cutoff 1 \
+    --hom-hap-Y-upper-cutoff 1 \
+    --CN0-hap-X-cutoff -1 \
+    --CN0-hap-Y-cutoff -1 \
+    --CN0-dip-X-cutoff -1 \
+    --CN0-dip-Y-cutoff -1 \
+    --aaf-XChr-cut 0.36 \
+    --fld-XChr-cut 4 \
+    --homfld-XChr-cut 6.5 \
+    --homfld-YChr-cut 6.5 \
+    --min-YChr-samples-cut 5 \
+    --priority-order PolyHighResolution,NoMinorHom,MonoHighResolution,OTV,UnexpectedGenotypeFreq,CallRateBelowThreshold,Other,OtherMA \
+    --recommended PolyHighResolution,NoMinorHom,MonoHighResolution,Hemizygous \
+    --genotype-p-value-cutoff 0.000001 \
+    --hom-mma-cutoff 8.5 \
+    --fld-ma-cutoff 4.2 \
+    --fld-ma-2-cutoff 4.2 \
+    --min-fld-ma-cutoff 3.2 \
+    --min-fld-ma-2-cutoff 3.2 \
+    --het-so-ma-2-cutoff -0.2 \
+    --hom-ro-ma-cutoff 0.2 \
+    --hom-ro-ma-2-cutoff 0.3 \
+    --hom-ro-ma-1-cutoff 0.3 \
+    --priority-order-multi-allele PolyHighResolution,NoMinorHom,MonoHighResolution,Hemizygous,UnexpectedGenotypeFreq,CallRateBelowThreshold,Other,OtherMA \
+    --best-cr-ma-cutoff 90.0 \
+    --use-multi-allele true \
+    --output-dir $OUTDIR/SNPolisher \
+    --log-file $OUTDIR/SNPolisher/ps_classification_update.log
+```
+
+# Save genotypes in VCF format
+Although /genotype/AxiomGT1.calls.txt has one copy of the original calls in one format, apt-format-result can be used to convert the calls into another format. apt-format-result can filter to smaller set of samples and probesets. A common probeset filter is to restrict reporting to probesets in /SNPolisher/Recommended.ps. apt-format-result can use batch-folder (folder containing 'AxiomAnalysisSuiteData') as input. The following example converts calls to VCF format for recommended probesets, sets ID from the default probeset_id to the extended_rsid, and includes copy number calls. Note that since the VCF ID must have a value, probesets with no extended_rsid will not be written to the VCF.
+
+```{bash,eval=F}
+apt-format-result \
+    --batch-folder $OUTDIR/genotypes \
+    --cn-region-calls-file $OUTDIR/CN/AxiomCNVMix.cnregioncalls.txt \
+    --snp-list-file $OUTDIR/SNPolisher/Recommended.ps \
+    --annotation-file $AXIOM_LIB_PATH/Axiom_Pk_mal.na36.r1.a1.annot.db \
+    --snp-identifier-column extended_rsid \
+    --export-chr-shortname true \
+    --export-vcf-file $OUTDIR/export/myresults.vcf \
+    --log-file $OUTDIR/export/myresults.log
+```
+
+# Save genotypes in VCF format with annotation
+Although /genotype/AxiomGT1.calls.txt has one copy of the original calls in one format, apt-format-result can be used to convert the calls into another format. apt-format-result can filter to smaller set of samples and probesets. A common probeset filter is to restrict reporting to probesets in /SNPolisher/Recommended.ps. apt-format-result can use batch-folder (folder containing 'AxiomAnalysisSuiteData') as input. The following example converts calls to VCF format for recommended probesets, sets ID from the default probeset_id to the extended_rsid, and includes copy number calls. Note that since the VCF ID must have a value, probesets with no extended_rsid will not be written to the VCF.
+
+```{bash,eval=F}
+apt-format-result \
+    --batch-folder $OUTDIR/genotypes \
+    --cn-region-calls-file $OUTDIR/CN/AxiomCNVMix.cnregioncalls.txt \
+    --snp-list-file $OUTDIR/SNPolisher/Recommended.ps \
+    --annotation-file $AXIOM_LIB_PATH/Axiom_Pk_mal.na36.r1.a1.annot.db \
+    --snp-identifier-column 'extended_rsid,Associated_Gene,Biomedical,Annotation_Notes' \
+    --export-chr-shortname true \
+    --export-vcf-file $OUTDIR/export/annotated.vcf \
+    --log-file $OUTDIR/export/annotated.log
+```
+
+# Save genotypes in PLINK format
+Although /genotype/AxiomGT1.calls.txt has one copy of the original calls in one format, apt-format-result can be used to convert the calls into another format. apt-format-result can filter to smaller set of samples and probesets. A common probeset filter is to restrict reporting to probesets in /SNPolisher/Recommended.ps. apt-format-result can use batch-folder (folder containing 'AxiomAnalysisSuiteData') as input. The following example converts calls to VCF format for recommended probesets, sets ID from the default probeset_id to the extended_rsid, and includes copy number calls. Note that since the VCF ID must have a value, probesets with no extended_rsid will not be written to the VCF.
+
+```{bash,eval=F}
+apt-format-result \
+    --batch-folder $OUTDIR/genotypes \
+    --cn-region-calls-file $OUTDIR/CN/AxiomCNVMix.cnregioncalls.txt \
+    --snp-list-file $OUTDIR/SNPolisher/Recommended.ps \
+    --annotation-file $AXIOM_LIB_PATH/Axiom_Pk_mal.na36.r1.a1.annot.db \
+    --snp-identifier-column extended_rsid \
+    --export-chr-shortname true \
+    --export-plink-file $OUTDIR/export \
+    --log-file $OUTDIR/export/plink.log
+```

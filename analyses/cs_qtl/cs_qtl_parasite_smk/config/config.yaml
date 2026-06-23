@@ -1,0 +1,7 @@
+# cs-QTL Scan B (parasite-anchored) — working directory
+#
+# Swap this path to switch local <-> Gadi. Convention: the directory
+# contains the inputs (anchor matrix, BED files, covariates) and a
+# `results/parasite_anchored/` subdirectory for the per-anchor outputs.
+
+csqtl_dir: "/g/data/pq84/malaria/cs_qtl/parasite_anchored/"

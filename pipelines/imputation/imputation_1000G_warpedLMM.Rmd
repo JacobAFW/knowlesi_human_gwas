@@ -1,0 +1,688 @@
+# WarpedLMM GWAS on 1000G-imputed data — parasitemia phenotype
+
+This Rmd is the parasitemia-warpedLMM counterpart to the severity-fastLMM
+analysis in `imputation_1000G.Rmd`. It assumes the imputed PLINK dataset
+already exists from that pipeline (i.e. that imputation, axiom-imputed
+merging, post-merge cleanup, and per-MAF filtering have been done) and
+picks up from the cleaned, merged dataset.
+
+Why a separate file:
+ - WarpedLMM uses a different python module (`warpedlmm-py3`, Anto's
+   patched fork) and writes outputs into a different working tree.
+ - The phenotype is parasitemia (continuous, log-skewed) — warping is the
+   whole point. fastLMM in `imputation_1000G.Rmd` runs on severity (3-level
+   ordinal). Keeping the two analyses in separate files mirrors the
+   intended manuscript structure: severity is the primary scan, warped
+   parasitemia is the supplementary / comparator scan (potentially a
+   second main analysis depending on overlap with severity).
+
+Strategy mirrors the severity fastLMM block exactly:
+ - Three MAF thresholds: 5%, 3%, 1%
+ - Three model variants per MAF:
+     basic   — parasitemia only
+     covar   — + age, sex via `--covariates`
+     hba     — + age, sex, hba37; restricted to alpha-globin-typed subset
+ - Total: 9 warpedLMM invocations.
+
+Controls are coded `parasitemia = 0` in the metadata join (so they don't
+get prematurely dropped by `na.omit()` in the covariate-prep step) and
+then explicitly filtered out at the `samples_to_exclude` stage. Effective
+N in every run is cases-only (Um + Sm); modelling a continuous phenotype
+with a hard zero spike from Controls would be uninformative.
+
+```{bash,eval=F}
+module load bcftools/1.12
+module load java/jdk-8.40
+module load R/4.3.1
+export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+
+source /g/data/pq84/python-3.9.2/bin/activate
+export PATH=$PATH:/g/data/pq84/bin/admixture_linux-1.3.0/
+
+# Inputs from imputation_1000G.Rmd
+IMP_DIR="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/imputation/1000g/1000g_gwas"
+
+# WarpedLMM working tree (mirrors the layout used in finding_optimal_model.Rmd)
+WARP_BASE="/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+
+# Patched warpedLMM module
+WARP_PY="/g/data/pq84/malaria/warpedLMM-py3"
+
+# Metadata from upstream pipeline
+GWAS_META="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv"
+HBA_META="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata_hba.tsv"
+
+# Annotation reference
+AXIOM_ANNO="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data"
+
+mkdir -p $WARP_BASE
+cd $WARP_BASE
+```
+
+# Stage imputed PLINK data into the warpedLMM tree
+
+We don't re-impute or re-merge — just copy the cleaned, post-merge dataset
+from `imputation_1000G.Rmd` (combined_axiom_plus_imputed_clean.{bed,bim,fam})
+and re-run the same MAF/HW/LD filtering against it inside the warpedLMM
+working tree. Keeping a separate working tree avoids stomping on the
+fastLMM outputs and keeps all warpedLMM products (.bed/.fam/results/plots)
+co-located for the manuscript.
+
+```{bash,eval=F}
+cp $IMP_DIR/combined_axiom_plus_imputed_clean.bed $WARP_BASE/
+cp $IMP_DIR/combined_axiom_plus_imputed_clean.bim $WARP_BASE/
+cp $IMP_DIR/combined_axiom_plus_imputed_clean.fam $WARP_BASE/
+
+cd $WARP_BASE
+```
+
+# Apply filters for missingness, HW, MAF, and LD
+# Generate data for different MAF thresholds
+
+Same filtering recipe as `imputation_1000G.Rmd` lines ~716–748. We re-run
+it here against the staged copy so every warpedLMM input is regenerated
+deterministically from the cleaned merged dataset (no implicit dependency
+on whatever filtered files happen to be sitting in `1000g_gwas/`).
+
+ - first `--recode` creates the initial .map / .ped files
+ - subsequent `--recode` regenerates .ped / .map
+ - `--make-bed` generates .bed / .bim / .fam
+ - `--mind` filters per sample (missingness)
+ - `--geno` filters per variant (missingness)
+
+FILTERED:
+ - exclude variants with > 20% missing alleles
+ - exclude variants with minor allele frequencies < 5% (then 3%, 1%)
+ - exclude samples with > 5% missing alleles (via `--mind 0.2` here,
+   matching upstream)
+ - HW p-value cutoff 1e-6
+
+```{bash,eval=F}
+cd $WARP_BASE
+
+# Base cleaning (run once, reused across all three MAF tiers)
+plink --bfile combined_axiom_plus_imputed_clean --recode --set-hh-missing --out cleaned
+plink --file cleaned --geno 0.2 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --file cleaned --mind 0.2 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --bfile cleaned --hwe 1e-6 --make-bed --out hw
+plink --bfile hw --recode --out hw
+
+# MAF 5% set — own subdir for parallel structure with maf_03/maf_01
+mkdir -p maf_05
+plink --file hw --maf 0.05 --make-bed --out maf_05/hw_maf
+plink --bfile maf_05/hw_maf --recode --out maf_05/hw_maf
+plink --file maf_05/hw_maf --indep-pairwise 50 5 0.5 --out maf_05/hw_maf_ld
+plink --bfile maf_05/hw_maf --recode --make-bed --exclude maf_05/hw_maf_ld.prune.out --out maf_05/hw_maf_ld
+
+# MAF 3% set
+mkdir -p maf_03
+plink --file hw --maf 0.03 --make-bed --out maf_03/hw_maf
+plink --bfile maf_03/hw_maf --recode --out maf_03/hw_maf
+plink --file maf_03/hw_maf --indep-pairwise 50 5 0.5 --out maf_03/hw_maf_ld
+plink --bfile maf_03/hw_maf --recode --make-bed --exclude maf_03/hw_maf_ld.prune.out --out maf_03/hw_maf_ld
+
+# MAF 1% set
+mkdir -p maf_01
+plink --file hw --maf 0.01 --make-bed --out maf_01/hw_maf
+plink --bfile maf_01/hw_maf --recode --out maf_01/hw_maf
+plink --file maf_01/hw_maf --indep-pairwise 50 5 0.5 --out maf_01/hw_maf_ld
+plink --bfile maf_01/hw_maf --recode --make-bed --exclude maf_01/hw_maf_ld.prune.out --out maf_01/hw_maf_ld
+```
+
+# Set up metadata for analyses
+# Repeat below for each MAF threshold (run in maf_05 dir, then maf_03, then maf_01)
+
+Mirrors the metadata block in `imputation_1000G.Rmd` lines ~750–840 but
+with parasitemia as the phenotype. Three metadata products per MAF:
+
+ - `warpedLMM_clean.fam` (basic): FID / IID / parasitemia
+ - `multi_column_covar.csv` (covar): FID / IID / age / sex
+ - `multi_column_covar_hba_subset.csv` (hba): FID / IID / age / sex / hba37
+
+Note on file format:
+WarpedLMM's `--help` calls these "csv format". The original run in
+`finding_optimal_model.Rmd` passed the .fam directly (whitespace-delimited)
+and it worked, so the parser is tolerant. We'll write whitespace/TSV here
+to match the existing fastLMM convention; if a future warpedLMM version
+becomes strict-CSV, swap `write_tsv` for `write_csv` and re-run.
+
+Sex coding: F = 1, M = 2 (PLINK convention; matches the fastLMM block).
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+
+gwas_metadata <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv")
+
+# ----------------------------- BASIC MODEL -----------------------------
+# Phenotype = parasitemia. Controls coded 0 (so na.omit/select doesn't
+# drop them prematurely in the covariate metadata branch); they will be
+# dropped at samples_to_exclude below.
+
+meta_combined <- read.table("hw_maf.fam", sep = " ") %>%
+	mutate(Sample = str_remove(V1, ".*WES")) %>%
+	mutate(Sample = str_remove(Sample, ".CEL")) %>%
+	mutate(Sample = str_remove(Sample, ".*_")) %>%
+	left_join(gwas_metadata) %>%
+	mutate(parasitemia = ifelse(grepl("Control", case), 0, parasitemia))
+
+Plink_fam <- meta_combined %>%
+	select(-Sample) %>%
+	select(1:5, parasitemia)
+
+# Updated fam with parasitemia in column 6
+write.table(Plink_fam, "hw_maf.fam", quote = FALSE, sep = " ", col.names = FALSE, row.names = FALSE)
+
+# Samples to exclude from BASIC run: NA parasitemia OR Control (parasitemia == 0)
+Plink_fam %>%
+	mutate(parasitemia = as.numeric(as.character(parasitemia))) %>%
+	filter(is.na(parasitemia) | parasitemia == 0) %>%
+	unique() %>%
+	write_tsv("samples_to_exclude.tsv", col_names = FALSE)
+
+# ----------------------------- COVAR MODEL -----------------------------
+# Covariates = age + sex. Same Control-zeroing trick so na.omit doesn't
+# drop them before we've extracted the rows we want; then explicitly drop
+# Controls in samples_to_exclude_covar.tsv.
+
+# Covariate file: FID, IID, age, sex (whitespace, no header)
+meta_combined %>%
+	select(-Sample) %>%
+	na.omit() %>%
+	mutate(sex = case_when(
+		sex %in% c("F", "Female", "female") ~ 1,   # PLINK: 1 = female (we follow the fastLMM block's coding for consistency)
+		sex %in% c("M", "Male",   "male")   ~ 2,
+		TRUE ~ NA_real_
+	)) %>%
+	select(V1, V2, age, sex) %>%
+	write_tsv("multi_column_covar.csv", col_names = FALSE)
+
+# Samples to exclude from COVAR run: any NA in metadata OR Control
+meta_combined %>%
+	select(-Sample) %>%
+	filter(if_any(everything(), is.na) | grepl("Control", case)) %>%
+	write_tsv("samples_to_exclude_covar.tsv", col_names = FALSE)
+
+# ----------------------------- HBA SUBSET MODEL -----------------------------
+# Covariates = age + sex + hba37. Restricted to samples with alpha-globin
+# genotyping. Same na.omit / Control-drop logic as covar; just an extra
+# left_join + filter on hba37.
+
+hba_data <- meta_combined %>%
+	left_join(
+		read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata_hba.tsv") %>%
+			select(Sample, hba37)
+	) %>%
+	filter(!is.na(hba37)) %>%
+	select(V1, V2, age, sex, hba37) %>%
+	mutate(sex = case_when(
+		sex %in% c("F", "Female", "female") ~ 1,
+		sex %in% c("M", "Male",   "male")   ~ 2,
+		TRUE ~ NA_real_
+	))
+
+hba_exclude <- meta_combined %>%
+	left_join(
+		read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata_hba.tsv") %>%
+			select(Sample, hba37)
+	) %>%
+	filter(if_any(everything(), is.na) | grepl("Control", case))
+
+hba_exclude %>%
+	write_tsv("samples_to_exclude_covar_hba_subset.tsv", col_names = FALSE)
+
+hba_data %>%
+	filter(!V1 %in% hba_exclude$V1) %>%
+	write_tsv("multi_column_covar_hba_subset.csv", col_names = FALSE)
+```
+
+# Generate recoded data for warpedLMM input
+
+WarpedLMM expects:
+ - a PLINK .bed (the test SNPs)
+ - a phenotype file: FID / IID / phenotype (one sample per row)
+ - optionally `--k0-snp-file`: a separate .bed of SNPs to construct the
+   similarity (kinship) matrix from. We pass an LD-pruned set here; this
+   matches the "basic" parameterisation in `finding_optimal_model.Rmd`
+   (line 421) and is the recommended setting for population-stratified
+   data — using the full SNP set inflates kinship variance.
+ - optionally `--covariates`: a covariate file (FID / IID / covar1 ...).
+
+We generate three parallel input sets per MAF (basic / covar / hba), each
+with its own sample-exclusion list and (where applicable) covariate file.
+
+```{bash,eval=F}
+# --- BASIC ---
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude.tsv --out warpedLMM
+plink --file warpedLMM --indep-pairwise 50 5 0.5 --out warpedLMM_ld
+plink --bfile warpedLMM --recode --make-bed --exclude warpedLMM_ld.prune.out --out warpedLMM_ld
+cat warpedLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > warpedLMM_clean.fam
+
+# --- COVAR (age + sex) ---
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude_covar.tsv --out warpedLMM_covar
+plink --file warpedLMM_covar --indep-pairwise 50 5 0.5 --out warpedLMM_covar_ld
+plink --bfile warpedLMM_covar --recode --make-bed --exclude warpedLMM_covar_ld.prune.out --out warpedLMM_covar_ld
+cat warpedLMM_covar.fam | awk '{print $1 "\t" $2 "\t" $6}' > warpedLMM_covar_clean.fam
+
+# --- HBA (age + sex + hba37, alpha-globin subset) ---
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude_covar_hba_subset.tsv --out warpedLMM_hba
+plink --file warpedLMM_hba --indep-pairwise 50 5 0.5 --out warpedLMM_hba_ld
+plink --bfile warpedLMM_hba --recode --make-bed --exclude warpedLMM_hba_ld.prune.out --out warpedLMM_hba_ld
+cat warpedLMM_hba.fam | awk '{print $1 "\t" $2 "\t" $6}' > warpedLMM_hba_clean.fam
+```
+
+# Run warpedLMM
+# 9 invocations total: {basic, covar, hba} × {maf_05, maf_03, maf_01}.
+# Output directories per run keep results decoupled from inputs and from
+# each other, so plotting/annotation can read each cleanly.
+
+CLI flags used:
+ - `snp_file`: the per-model PLINK .bed (test SNPs)
+ - `phenotype_file`: 3-col fam-format file with parasitemia in col 3
+ - `--covariates`: covariate file (covar / hba models only)
+ - `--k0-snp-file`: LD-pruned .bed for the similarity matrix
+ - `--output_directory`: per-model output dir
+ - `--save`: persist the warped phenotype for diagnostics (worth having
+   for reviewers/methods if §5 gets promoted to main)
+ - `--random_restarts 5`: standard for a real (non-test) run; bump if
+   warping likelihood looks unstable
+ - default `--pvalue_cutoff 5e-8` (genome-wide significance) for the
+   inclusion-of-large-effect-loci step
+
+```{bash,eval=F}
+# Create output dirs (absolute, before we cd away).
+# Repeat this whole block with maf_03 / maf_01 substituted for maf_05
+# to cover the other two frequency tiers.
+mkdir -p $WARP_BASE/maf_05/basic
+mkdir -p $WARP_BASE/maf_05/covar
+mkdir -p $WARP_BASE/maf_05/hba
+
+# warpedLMM-py3 is a local source tree, NOT a pip-installed package — the
+# python venv activated in the header is the generic /g/data/pq84 python,
+# which doesn't expose warpedlmm. So we cd into the warpedLMM-py3 tree
+# (matches the original invocation in finding_optimal_model.Rmd line 417)
+# and pass absolute paths to every input/output.
+cd $WARP_PY
+
+# --- BASIC ---
+python3 -m warpedlmm \
+	$WARP_BASE/maf_05/warpedLMM.bed \
+	$WARP_BASE/maf_05/warpedLMM_clean.fam \
+	--k0-snp-file $WARP_BASE/maf_05/warpedLMM_ld.bed \
+	--output_directory $WARP_BASE/maf_05/basic \
+	--save \
+	--random_restarts 5
+
+# --- COVAR (age + sex) ---
+python3 -m warpedlmm \
+	$WARP_BASE/maf_05/warpedLMM_covar.bed \
+	$WARP_BASE/maf_05/warpedLMM_covar_clean.fam \
+	--covariates $WARP_BASE/maf_05/multi_column_covar.csv \
+	--k0-snp-file $WARP_BASE/maf_05/warpedLMM_covar_ld.bed \
+	--output_directory $WARP_BASE/maf_05/covar \
+	--save \
+	--random_restarts 5
+
+# --- HBA (age + sex + hba37, alpha-globin subset) ---
+python3 -m warpedlmm \
+	$WARP_BASE/maf_05/warpedLMM_hba.bed \
+	$WARP_BASE/maf_05/warpedLMM_hba_clean.fam \
+	--covariates $WARP_BASE/maf_05/multi_column_covar_hba_subset.csv \
+	--k0-snp-file $WARP_BASE/maf_05/warpedLMM_hba_ld.bed \
+	--output_directory $WARP_BASE/maf_05/hba \
+	--save \
+	--random_restarts 5
+```
+
+To submit as a PBS job rather than running interactively (recommended for
+the maf_01 run especially — 9 chains worth of warping likelihood is not
+fast), wrap the three calls in a script and submit with the same header
+template you used in `imputation_1000G.Rmd`:
+
+```{bash,eval=F}
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N warpedlmm_1000g_maf_05
+#PBS -j oe
+#PBS -m ae
+#PBS -l walltime=24:00:00,mem=80GB,ncpus=10,jobfs=5GB
+#PBS -l storage=gdata/pq84+scratch/pq84
+#PBS -M jacob.westaway@menzies.edu.au
+
+# (set up modules + paths as above, then the three warpedlmm invocations)
+```
+
+# Plotting (per MAF, per model)
+
+Reuse the existing R plotter — same script the original warpedLMM run
+used. It expects to be run from inside the output directory (it reads
+`testing_K0_ld.tsv` etc. relative to cwd), so we cd in per model.
+
+```{bash,eval=F}
+cd $WARP_BASE/maf_05/basic
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
+
+cd $WARP_BASE/maf_05/covar
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
+
+cd $WARP_BASE/maf_05/hba
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
+
+# Repeat for $WARP_BASE/maf_03/{basic,covar,hba} and $WARP_BASE/maf_01/{basic,covar,hba}
+```
+
+# Annotation
+
+Mirror of `imputation_1000G.Rmd` lines 866–973: pull gene annotations from
+the recommended Axiom-annotated VCF for hits in the .txt outputs, then —
+because imputed SNPs aren't in the Axiom annotation — flag imputed lead
+SNPs that have no Axiom rsID within ±50 kb (the existing `imputation_1000G`
+block uses 50 kb despite the comment saying ±1000 bp; we keep 50 kb here
+for parity).
+
+## Get gene annotations from the annotated VCF
+
+Run from inside whichever output directory you're annotating (e.g.
+`$WARP_BASE/maf_05/covar`).
+
+```{bash,eval=F}
+awk '{print $4}' sig_snps_testing_K0_ld.txt | sed -e 's/"//g' > grep_patterns.txt
+bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sig_snps_testing_K0_ld_annotation.txt
+
+awk '{print $4}' sug_snps_testing_K0_ld.txt | sed -e 's/"//g' > grep_patterns.txt
+bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sug_snps_testing_K0_ld_annotation.txt
+```
+
+## Annotate imputed SNPs (no annotation from Axiom)
+
+How many lead hits are imputed and don't have a nearby Axiom-typed proxy?
+This is the same logic as `imputation_1000G.Rmd` — adapted to read the
+warpedlmm-produced .txt outputs (which have the same column layout as the
+fastlmm versions for the suggestive/significant tables).
+
+```{R,eval=F}
+library(tidyverse)
+
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+
+# Read in warpedLMM results (sig + sug)
+gwas_results <- read_tsv("sig_snps_testing_K0_ld.txt", col_names = FALSE) %>%
+	select(rsID = X4, Chr = X5, Pos = X7, PValue = X8, SnpWeight = X9, SnpWeightSE = X10, EffectSize = X11) %>%
+	add_column(Threshold = "sig") %>%
+	rbind(
+		read_tsv("sug_snps_testing_K0_ld.txt", col_names = FALSE, skip = 11) %>%
+			select(rsID = X4, Chr = X5, Pos = X7, PValue = X8, SnpWeight = X9, SnpWeightSE = X10, EffectSize = X11) %>%
+			add_column(Threshold = "sug")
+	)
+
+# Read in annotations
+axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+	mutate(
+		dbsnp    = na_if(`dbSNP RS ID`,    "---"),
+		extended = na_if(`Extended RSID`,  "---"),
+		cust     = na_if(`cust_rsid`,      "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(rsid_final, .keep_all = TRUE)
+
+# Join datasets
+gwas_results_annotated <- gwas_results %>%
+	left_join(axiom_anno_df, by = c("rsID" = "rsid_final")) %>%
+	arrange(Chr, Pos)
+
+write_tsv(gwas_results_annotated, "full_annotation.tsv")
+
+# Identify imputed vs non-imputed SNPs (imputed lead SNPs typically don't
+# have an "rs" prefix in this dataset)
+lead_snp_df <- gwas_results_annotated %>%
+	mutate(is_imputed = !str_detect(rsID, "^rs"))
+
+# Separate imputed and non-imputed
+imputed_snps     <- lead_snp_df %>% filter(is_imputed)
+non_imputed_snps <- lead_snp_df %>% filter(!is_imputed) %>% select(Chr, Pos)
+
+# Check whether each imputed lead has a non-imputed Axiom hit within ±50 kb
+# (matches the proximity threshold used in the severity fastLMM annotation
+# block; fastLMM block had a misleading "±1000 bp" comment but the code
+# uses 50000)
+lead_status <- imputed_snps %>%
+	rowwise() %>%
+	mutate(
+		lead_snp = if_else(
+			any(
+				abs(non_imputed_snps$Pos - Pos) <= 50000 &
+				non_imputed_snps$Chr == Chr
+			),
+			"Yes", "No"
+		)
+	) %>%
+	ungroup() %>%
+	select(rsID, lead_snp)
+
+# Merge back
+lead_snp_df <- lead_snp_df %>%
+	left_join(lead_status, by = "rsID") %>%
+	mutate(lead_snp = if_else(is.na(lead_snp), "Yes", lead_snp))   # rs* hits get "Yes" by definition
+
+lead_snp_df %>%
+	relocate(lead_snp, is_imputed) %>%
+	write_tsv("full_annotation.tsv")
+
+# Imputed lead SNPs with no Axiom-typed proxy nearby — these are the
+# genuinely "new" warpedLMM hits introduced by imputation.
+lead_snp_df %>%
+	filter(is_imputed & lead_snp == "No") %>%
+	select(rsID, Chr, Pos, PValue, SnpWeight, SnpWeightSE, EffectSize, Threshold) %>%
+	arrange(Chr, Pos) %>%
+	mutate(
+		new_signal = c(TRUE, diff(Pos) > 50000 | diff(Chr) != 0),
+		signal_id  = cumsum(new_signal)
+	) %>%
+	select(-new_signal) %>%
+	write_tsv("imputed_snps_no_lead.tsv")
+```
+
+# Post-hoc exploration
+
+## Overlap and discordance between basic and covariate models
+
+Mirror of `imputation_1000G.Rmd` lines 977–1038. Run inside an MAF
+directory (e.g. `$WARP_BASE/maf_05`). Expects per-model .txt outputs to
+have been produced by the plotting/summary script as
+`sug_snps_testing_K0_ld.txt` inside each `{basic,covar,hba}/` subdir.
+
+```{R,eval=F}
+library(tidyverse)
+
+# Reuse the column header from one of the suggestive output tables;
+# add_column / relocate inserts a leading sentinel column to absorb the
+# unnamed first column the .txt files carry.
+column_names <- read_tsv("basic/sug_snps_testing_K0_ld.txt", col_names = FALSE, n_max = 1) %>%
+	add_column(to_drop = NA) %>%
+	relocate(to_drop) %>%
+	unlist() %>%
+	as.character()
+
+simple <- read_tsv("basic/sug_snps_testing_K0_ld.txt", col_names = column_names)
+covar  <- read_tsv("covar/sug_snps_testing_K0_ld.txt", col_names = column_names)
+
+# SNPs unique to one model (i.e. discordant between basic and covar)
+discordant_snps <- bind_rows(
+	simple %>% mutate(source = "simple"),
+	covar  %>% mutate(source = "covar")
+) %>%
+	group_by(SNP, Chr, ChrPos) %>%
+	summarise(n_sources = n_distinct(source), .groups = "drop") %>%
+	filter(n_sources == 1) %>%
+	left_join(
+		bind_rows(
+			simple %>% mutate(source = "simple"),
+			covar  %>% mutate(source = "covar")
+		),
+		by = c("SNP", "Chr", "ChrPos")
+	)
+
+# SNPs shared across both models
+overlapping_snps <- inner_join(
+	simple %>% select(SNP, Chr, ChrPos),
+	covar  %>% select(SNP, Chr, ChrPos),
+	by = c("SNP", "Chr", "ChrPos")
+)
+
+# Annotate discordant SNPs against Axiom annotation
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+
+axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+	mutate(
+		dbsnp    = na_if(`dbSNP RS ID`,    "---"),
+		extended = na_if(`Extended RSID`,  "---"),
+		cust     = na_if(`cust_rsid`,      "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(rsid_final, .keep_all = TRUE)
+
+discordant_snps_annotated <- discordant_snps %>%
+	left_join(axiom_anno_df, by = c("SNP" = "rsid_final")) %>%
+	arrange(Chr, ChrPos) %>%
+	select(SNP, Chr, ChrPos, source, PValue, `Associated Gene`)
+
+write_tsv(discordant_snps_annotated, "discordant_snps_annotated.tsv")
+```
+
+## Compare MAF5 / MAF3 / MAF1 — what comes up at lower MAF but not at MAF5?
+
+Mirror of `imputation_1000G.Rmd` lines 1126–1174. Run from `$WARP_BASE`.
+Uses the covar model as the reference (matches the severity fastLMM
+convention so the two analyses are directly comparable).
+
+```{R,eval=F}
+library(tidyverse)
+
+column_names <- read_tsv("maf_05/covar/sug_snps_testing_K0_ld.txt", col_names = FALSE, n_max = 1) %>%
+	add_column(to_drop = NA) %>%
+	relocate(to_drop) %>%
+	unlist() %>%
+	as.character()
+
+maf5 <- read_tsv("maf_05/covar/sug_snps_testing_K0_ld.txt", col_names = column_names) %>% add_column(source = "maf5")
+maf3 <- read_tsv("maf_03/covar/sug_snps_testing_K0_ld.txt", col_names = column_names) %>% add_column(source = "maf3")
+maf1 <- read_tsv("maf_01/covar/sug_snps_testing_K0_ld.txt", col_names = column_names) %>% add_column(source = "maf1")
+
+# Hits that show up at MAF1/MAF3 but not MAF5 — the "rare-variant rescue"
+# fraction, primarily of interest for malaria-protective alleles that are
+# at low frequency in this Indonesian cohort.
+low_maf <- maf1 %>%
+	rbind(maf3) %>%
+	unique() %>%
+	anti_join(maf5, by = c("SNP", "Chr", "ChrPos"))
+
+# Annotate
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+
+axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+	mutate(
+		dbsnp    = na_if(`dbSNP RS ID`,    "---"),
+		extended = na_if(`Extended RSID`,  "---"),
+		cust     = na_if(`cust_rsid`,      "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(rsid_final, .keep_all = TRUE)
+
+low_maf_annotated <- low_maf %>%
+	left_join(axiom_anno_df, by = c("SNP" = "rsid_final")) %>%
+	arrange(Chr, ChrPos) %>%
+	select(SNP, Chr, ChrPos, source, PValue, `Associated Gene`, module)
+
+write_tsv(low_maf_annotated, "low_maf_snps_annotated.tsv")
+```
+
+# Targeted analysis
+
+## rsIDs of interest — established malaria-relevant loci
+
+Mirror of `imputation_1000G.Rmd` lines 1180–1237. Cross-references the
+warpedLMM hits at maf_01/covar against the canonical malaria-resistance
+gene set (Duffy / DARC / HBB / HBA / SAO / G6PD), so we can immediately
+see which of the established protective loci come through under warping
+on parasitemia even if they don't survive a primary p-value cutoff.
+
+```{R,eval=F}
+library(tidyverse)
+
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+
+axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+	mutate(
+		dbsnp    = na_if(`dbSNP RS ID`,    "---"),
+		extended = na_if(`Extended RSID`,  "---"),
+		cust     = na_if(`cust_rsid`,      "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(rsid_final, .keep_all = TRUE)
+
+target_genes <- axiom_anno_df %>%
+	select(rsid_final, `Associated Gene`) %>%
+	filter(grepl("Duffy",  `Associated Gene`) | # Duffy
+	       grepl("ACKR1",  `Associated Gene`) | # DARC - Duffy Antigen Receptor for Chemokines
+	       grepl("HBB",    `Associated Gene`) | # HBB / Sickle Cell
+	       grepl("HBA",    `Associated Gene`) | # HBA / Alpha-thalassaemia
+	       grepl("SLC4A1", `Associated Gene`) | # SAO / Southeast Asian Ovalocytosis
+	       grepl("G6PD",   `Associated Gene`))  # G6PD Deficiency
+
+target_genes_clean <- target_genes %>%
+	mutate(gene_match = str_extract(`Associated Gene`, "\\b(HBB|HBA1|HBA2|ACKR1|G6PD|SLC4A1)\\b")) %>%
+	filter(!is.na(gene_match))
+
+# Match warpedLMM hits at maf_01/covar (the most permissive frequency tier)
+host_hits <- read_tsv("maf_01/covar/testing_K0_ld.tsv") %>%
+	inner_join(target_genes_clean, by = c("SNP" = "rsid_final"))
+
+host_hits %>%
+	count(gene_match) %>%
+	arrange(desc(n))
+
+# Sanity-check that the canonical G6PD A- variants are present in the
+# imputed bim (they may live in the imputed-only fraction)
+bim <- read.table("maf_01/hw_maf.bim", header = FALSE)
+colnames(bim) <- c("CHR", "SNP", "CM", "BP", "A1", "A2")
+
+bim %>%
+	filter(SNP %in% c("rs1050828", "rs137852328", "rs1050829"))
+
+axiom_anno_df %>%
+	filter(`dbSNP RS ID` == "rs1050828") %>%
+	select(`Probe Set ID`, `cust_rsid`, `Extended RSID`, `dbSNP RS ID`, rsid_final)
+```
+
+# Notes for the comparison-with-severity step (Mon 11)
+
+When the warpedLMM jobs finish and outputs come back from Gadi, the
+intended comparison is:
+
+ 1. Pull `full_annotation.tsv` from each of the 9 warpedLMM runs and
+    the equivalent severity-fastLMM tables from `imputation_1000G.Rmd`.
+ 2. Per MAF tier and per covariate model, compute:
+      - overlap (hits significant or suggestive in both)
+      - warped-only (parasitemia-specific hits not seen in severity)
+      - severity-only (severity-specific hits not seen in parasitemia)
+ 3. For warped-only hits, run gene-level annotation lookup (UniProt /
+    OMIM / GTEx / open targets) on each non-overlapping locus.
+ 4. Decision point for §5:
+      - heavy overlap + few warped-specific extras → §5 stays as
+        supplementary (parasitemia warping reproduces severity GWAS, no
+        new biology to anchor a separate analysis)
+      - substantial divergent features → manuscript anchor becomes two
+        GWAS analyses (severity + parasitemia), §5 promoted to a main
+        results subsection
+
+This last step lives outside this Rmd and will happen back in the local
+manuscript directory on Mon 11 once the Gadi run completes.

@@ -1,0 +1,16 @@
+__default__:
+  jobname: "csqtl-A-{rule}-{wildcards.anchor}"
+  ncpus: 1
+  mem_mb: 8000
+  walltime: "12:00:00"
+  storage: "gdata/pq84+scratch/pq84"
+  account: "jw1542"
+  queue: "normalbw"
+  email: "jacob.westaway@menzies.edu.au"
+  mailon: "a"
+  jobout: "oe"
+
+run_csqtl_fastlmm:
+  jobname: "csqtl-A-fastlmm-{wildcards.anchor}"
+  ncpus: 5
+  mem_mb: 40000

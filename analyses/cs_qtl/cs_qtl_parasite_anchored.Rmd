@@ -1,0 +1,642 @@
+---
+title: "cs-QTL Scan B — parasite-anchored"
+author: "Jacob Westaway"
+output: html_document
+---
+
+# cs-QTL Scan B: `parasite_anchor ~ host_SNP`
+
+Cross-species QTL scan testing whether host genome-wide variation
+associates with parasite GWAS lead-SNP genotypes. Mirror of the eQTL
+framework (`repo_reference/.../eqtl_mapping/eQTL_custom.Rmd`) with
+cross-organism deviations specified in `cs_qtl_design_v6.md`.
+
+For Scan A (host-anchored), see `cs_qtl_host_anchored.Rmd`.
+
+---
+
+# §0 Paths
+
+Defined once at the top so the same Rmd runs locally and on Gadi by
+swapping this block. Host and parasite source data live in different
+Gadi directories — both need to be readable from `CSQTL_DIR`.
+
+```{bash, eval = FALSE}
+start_pbs_big_boy
+module load R/4.3.1
+module load htslib/1.16
+export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+source /g/data/pq84/malaria/boxes/eqtl/bin/activate
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+
+# ---- Gadi paths (production, n = 213) -----------------------------------
+HOST_DATA_DIR=/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g
+HOST_BED_PREFIX=$HOST_DATA_DIR/hw_maf
+
+PARASITE_DATA_DIR=/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/fastlmm_updated_framework/geno_5/MAF_5
+PARASITE_BED_PREFIX=$PARASITE_DATA_DIR/fastLMM
+
+METADATA_FILE=/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/full_dataset_011223.csv
+
+# Parasite GWAS hit table — regenerated from supplementary_file_2.xlsx
+# (sheet `Pass_threshold`) on 2026-05-22. The original parasite_gwas_hits.tsv
+# had corrupted PValue values for Parasitemia rows (rank integers merged into
+# the P column during xlsx → tsv conversion).
+# TODO: upload cs_qtl_local/inputs/parasite_gwas_hits_clean.tsv → this path
+# before running §5.
+PARASITE_HITS=/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/cs_qtl/parasite_anchored/parasite_gwas_hits_clean.tsv
+
+CSQTL_DIR=/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/cs_qtl/parasite_anchored
+mkdir -p $CSQTL_DIR
+cd $CSQTL_DIR
+
+# ---- Local smoke paths (n = 50 test cohort) — uncomment for local run ---
+# HOST_DATA_DIR=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs
+# HOST_BED_PREFIX=$HOST_DATA_DIR/host_subset
+# PARASITE_DATA_DIR=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs
+# PARASITE_BED_PREFIX=$PARASITE_DATA_DIR/parasite_subset
+# METADATA_FILE=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs/cs_qtl_metadata_foundation.tsv
+# PARASITE_HITS=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs/parasite_gwas_hits_clean.tsv
+# CSQTL_DIR=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/drafts/cs_qtl_v2/local_test/parasite_anchored
+```
+
+# 1 Sample harmonisation — paired host/parasite, n = 213
+
+The overlap files (`overlap_samples_index.tsv`, `host_keep.tsv`,
+`parasite_keep.tsv`) are byte-identical to those produced in Scan A
+(same inputs → same outputs). Either re-run the block below or symlink
+from the host-anchored `CSQTL_DIR` to save the join step. Re-running is
+the safer default — if the upstream BEDs or metadata have shifted between
+scans, you want the assertion to fire here rather than further downstream.
+
+```{r, eval = FALSE}
+library(tidyverse)
+
+# R-side paths (mirror of the bash block above — keep these in sync)
+HOST_DATA_DIR     <- "/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+HOST_BED_PREFIX   <- file.path(HOST_DATA_DIR, "hw_maf")
+
+PARASITE_DATA_DIR <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/fastlmm_updated_framework/geno_5/MAF_5"
+PARA_BED_PREFIX   <- file.path(PARASITE_DATA_DIR, "fastLMM")
+
+METADATA_FILE <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/full_dataset_011223.csv"
+
+CSQTL_DIR <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/cs_qtl/parasite_anchored"
+setwd(CSQTL_DIR)
+
+# Host .fam → canonical short ID
+host_fam <- read_table(paste0(HOST_BED_PREFIX, ".fam"), col_names = FALSE) %>%
+  transmute(host_plink_id = X2,
+            sample_id     = str_extract(X2, "(?<=_)[^_]+(?=\\.CEL$)"))
+
+# PK_SB_DNA_NNN → clinical short ID mapping
+pk_index <- readxl::read_xlsx(
+    "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/PK_Sabah_Sample_naming_indexes.xlsx") %>%
+  select(1:3) %>%
+  mutate(subjectid = str_pad(subjectid, 3, pad = "0")) %>%
+  unite(short, c("group", "subjectid"), sep = "") %>%
+  dplyr::rename(pk_sb = sampleid)
+
+# Parasite .fam → canonical short ID
+para_fam <- read_table(paste0(PARA_BED_PREFIX, ".fam"), col_names = FALSE) %>%
+  transmute(parasite_plink_id = X2,
+            short_raw         = str_remove(X2, "_DK.*$")) %>%
+  left_join(pk_index, by = c("short_raw" = "pk_sb")) %>%
+  mutate(sample_id = coalesce(short, short_raw)) %>%
+  select(parasite_plink_id, sample_id)
+
+# --- Dedup: REM111 sequenced twice in fastLMM cohort. Keep the bare 'REM111'
+#     row (Pk.imiss F_MISS=0.0088) and drop the _DK*-suffixed re-run
+#     (F_MISS=0.0100). RK024 also duplicated (F_MISS 0.0097 vs 0.0162);
+#     both RK024 copies are unpaired with host, so neither is in the cohort,
+#     but we drop the worse run for para_fam hygiene.
+para_fam <- para_fam %>%
+  filter(!parasite_plink_id %in% c(
+    "REM111_DKDN220017437-1A_H7YMHDSX5_L4",   # F_MISS = 0.0100, lost to bare REM111 (0.0088)
+    "RK024_DKDN220017415-1A_H7YMHDSX5_L4"     # F_MISS = 0.0162, lost to bare RK024 (0.0097)
+  ))
+
+stopifnot("Parasite dedup failed" =
+            anyDuplicated(para_fam$sample_id) == 0)
+
+# Metadata sanity-check key
+meta <- read_csv(METADATA_FILE) %>%
+  mutate(sample_id = str_to_upper(studycode)) %>%
+  distinct(sample_id, .keep_all = TRUE)
+
+# Inner-join → paired strict-QC cohort
+overlap <- host_fam %>%
+  inner_join(para_fam, by = "sample_id") %>%
+  semi_join(meta,      by = "sample_id") %>%
+  arrange(sample_id)
+
+stopifnot("Cohort tripwire failed: expected n=213" = nrow(overlap) == 213)
+message("Paired strict-QC cohort: n = ", nrow(overlap))
+
+write_tsv(overlap, file.path(CSQTL_DIR, "overlap_samples_index.tsv"))
+
+overlap %>%
+  transmute(FID = host_plink_id,     IID = host_plink_id) %>%
+  write_tsv(file.path(CSQTL_DIR, "host_keep.tsv"),     col_names = FALSE)
+
+overlap %>%
+  transmute(FID = parasite_plink_id, IID = parasite_plink_id) %>%
+  write_tsv(file.path(CSQTL_DIR, "parasite_keep.tsv"), col_names = FALSE)
+```
+
+# 2 Host genotype QC — restrict to overlap
+
+Already QC'd upstream (`hw_maf` is post-HWE/MAF/missingness). Just
+`--keep` the n = 213 cohort against the source BED. Output BED is the
+**test_snps** for Scan B.
+
+```{bash, eval = FALSE}
+plink --bfile $HOST_BED_PREFIX \
+      --keep   $CSQTL_DIR/host_keep.tsv \
+      --make-bed \
+      --out    $CSQTL_DIR/host_overlap
+
+wc -l $CSQTL_DIR/host_overlap.fam
+```
+
+This `host_overlap` BED is the **test_snps** for Scan B.
+
+# 3 Parasite genotype QC — restrict to n = 213
+
+Already QC'd upstream (`fastLMM` is the strict-5/5/MAF5 cohort per
+`GADI_PATHS.md`). Just `--keep` the n = 213 cohort.
+
+```{bash, eval = FALSE}
+plink --bfile $PARASITE_BED_PREFIX \
+      --keep   $CSQTL_DIR/parasite_keep.tsv \
+      --make-bed \
+      --out    $CSQTL_DIR/parasite_overlap
+
+wc -l $CSQTL_DIR/parasite_overlap.fam
+```
+
+(Used in this scan only as the *source* for parasite anchor genotype
+extraction (§8) and partner-organism PCs (§6). `parasite_overlap` is
+NOT the test_snps BED for Scan B — the test_snps BED is host.)
+
+# 4 K0 BED — LD-pruned host BED
+
+Per design v6 §4: `K0` = same organism as `test_snps`. Scan B test_snps
+is host, so K0 = LD-pruned host. Window 100 / step 5 / r² < 0.2 (same
+recipe as eQTL).
+
+```{bash, eval = FALSE}
+plink --bfile $CSQTL_DIR/host_overlap \
+      --indep-pairwise 100 5 0.2 \
+      --out  $CSQTL_DIR/host_overlap_ld_prune
+
+plink --bfile $CSQTL_DIR/host_overlap \
+      --make-bed \
+      --exclude $CSQTL_DIR/host_overlap_ld_prune.prune.out \
+      --out     $CSQTL_DIR/host_overlap_ld
+```
+
+# 5 Anchor selection — parasite GWAS leads (both models)
+
+Per design v6 §5: pool **Severity + Parasitemia** hits (sig + sug),
+dedupe on (Chr, ChrPos), then PLINK `--clump`. Clump params for
+parasite (small genome — 0.6–3.4 Mb chromosomes):
+`--clump-p1 5e-5 --clump-p2 1e-3 --clump-r2 0.2 --clump-kb 100`.
+
+Parasite hits have no `is_imputed` flag — the imputed-friend filter
+step from Scan A's §5 is skipped here.
+
+> ⚠️ **FLAG — parasite SNP ID matching to .bim**
+>
+> `parasite_gwas_hits_clean.tsv` carries a `SNP` column in `chr08:1671007`
+> format. The R block below passes that column directly to PLINK
+> `--clump` via `--clump-snp-field SNP`. PLINK matches SNP IDs by exact
+> string against the `.bim` — if the `.bim` SNP column doesn't match the
+> `chr08:1671007` format (e.g. it's `08:1671007` without the `chr` prefix,
+> or has an allele suffix like `chr08:1671007:A:T`), PLINK silently drops
+> unmatched hits.
+>
+> **Verification before the clump:**
+> ```
+> awk '{print $2}' $CSQTL_DIR/parasite_overlap.bim | head -5
+> head -3 $CSQTL_DIR/parasite_hits_dedup.tsv | cut -f1
+> ```
+> Confirm both sources use the same format. If they don't match, fall
+> back to the .bim-join recipe (mirror of Scan A §5):
+>
+> ```r
+> bim <- read_tsv("parasite_overlap.bim",
+>                 col_names = c("CHR","SNP","CM","BP","A1","A2"))
+> hits_joined <- hits %>%
+>   inner_join(bim %>% select(CHR, BP, SNP_bim = SNP),
+>              by = c("Chr" = "CHR", "ChrPos" = "BP")) %>%
+>   transmute(SNP = SNP_bim, P = PValue)
+> # write_tsv → re-run --clump
+> ```
+>
+> **Verification after the clump:**
+> ```
+> wc -l $CSQTL_DIR/parasite_anchor_lead_snps.txt
+> ```
+> Expect a small handful of clumps — parasite GWAS hits are ~120 total
+> across both models, so post-clump anchor count will be much smaller
+> than Scan A's 46.
+
+```{r, eval = FALSE}
+# Step 1: pool both models (Severity + Parasitemia, Sig + Sug), dedupe on
+# (Chr, ChrPos), then JOIN to parasite_overlap.bim to get the .bim SNP IDs.
+#
+# Why join: parasite_gwas_hits_clean.tsv carries SNP as `chr08:1671007`
+# (short) but parasite_overlap.bim writes IDs as `ordered_PKNH_08_v2:1671007:A:T:.`
+# (verbose). Without the join, PLINK silently drops every hit at --clump.
+library(tidyverse)
+
+CSQTL_DIR     <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/cs_qtl/parasite_anchored"
+PARASITE_HITS <- file.path(CSQTL_DIR, "parasite_gwas_hits_clean.tsv")
+
+# Read hits, dedupe, normalise Chr to bare integer
+hits <- read_tsv(PARASITE_HITS, show_col_types = FALSE) %>%
+  distinct(Chr, ChrPos, .keep_all = TRUE) %>%
+  mutate(Chr_int = as.integer(str_remove(as.character(Chr), "^chr0*")))
+
+# Read parasite .bim (CHR column is bare integer per PLINK convention)
+bim <- read_tsv(file.path(CSQTL_DIR, "parasite_overlap.bim"),
+                col_names = c("CHR","SNP","CM","BP","A1","A2"),
+                show_col_types = FALSE) %>%
+  mutate(CHR_int = as.integer(CHR))
+
+# Join hits ↔ .bim on (Chr_int, ChrPos) → recover the .bim SNP ID
+hits_joined <- hits %>%
+  inner_join(bim %>% select(CHR_int, BP, SNP_bim = SNP),
+             by = c("Chr_int" = "CHR_int", "ChrPos" = "BP"))
+
+message("Parasite hits after (Chr,ChrPos) dedup:    ", nrow(hits))
+message("Hits matched in parasite_overlap.bim:      ", nrow(hits_joined))
+
+# Write clump input using the .bim SNP ID (guaranteed match)
+hits_joined %>%
+  transmute(SNP = SNP_bim, P = PValue) %>%
+  write_tsv(file.path(CSQTL_DIR, "parasite_hits_for_clump.tsv"))
+```
+
+```{bash, eval = FALSE}
+# Step 2: PLINK --clump against the n=213 parasite BED
+plink --bfile  $CSQTL_DIR/parasite_overlap \
+      --clump  $CSQTL_DIR/parasite_hits_for_clump.tsv \
+      --clump-p1 5e-5 \
+      --clump-p2 1e-3 \
+      --clump-r2 0.2 \
+      --clump-kb 100 \
+      --out    $CSQTL_DIR/parasite_anchors_clumped
+
+# Extract lead-SNP IDs (column SNP from .clumped output)
+awk 'NR > 1 && $3 != "" { print $3 }' $CSQTL_DIR/parasite_anchors_clumped.clumped \
+  > $CSQTL_DIR/parasite_anchor_lead_snps.txt
+
+# !! Verification — confirm against the FLAG above !!
+wc -l $CSQTL_DIR/parasite_anchor_lead_snps.txt
+```
+
+# 6 PCs — parasite PCs (partner organism for Scan B)
+
+Per design v6 §6: 5 PCs of the partner organism (parasite here, since
+test_snps is host). Computed cohort-wide (full parasite BED, n = 424
+per `GADI_PATHS.md`), then restricted to n = 213.
+
+```{bash, eval = FALSE}
+# Cohort-wide PCs (uses full source BED, not the n=213 subset)
+plink2 --bfile $PARASITE_BED_PREFIX \
+       --pca 10 \
+       --out   $CSQTL_DIR/parasite_pcs_cohort
+```
+
+```{r, eval = FALSE}
+# Restrict PCs to n=213 cohort
+library(tidyverse)
+
+CSQTL_DIR <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/cs_qtl/parasite_anchored"
+
+overlap <- read_tsv(file.path(CSQTL_DIR, "parasite_keep.tsv"),
+                    col_names = c("FID", "IID"))
+
+pcs <- read_table(file.path(CSQTL_DIR, "parasite_pcs_cohort.eigenvec")) %>%
+  dplyr::rename(FID = `#FID`)
+
+pcs %>%
+  semi_join(overlap, by = "IID") %>%
+  select(FID, IID, PC1:PC5) %>%
+  write_tsv(file.path(CSQTL_DIR, "parasite_pcs_5.tsv"))
+```
+
+# 7 Covariate file assembly
+
+Two files per design v6 §6:
+
+- `csqtl_parasite_anchored_covariates_metadata.tsv` — FID + IID + age + sex (sensitivity comparator)
+- `csqtl_parasite_anchored_covariates_metadata_5pcs.tsv` — + PC1..PC5 (primary)
+
+Same human GWAS metadata source as Scan A — age/sex are human attributes,
+identical across scans. FID/IID are **host_plink_id** here (Scan B
+test_snps + K0 are host BEDs).
+
+```{r, eval = FALSE}
+library(tidyverse)
+
+# --- Cleaned human GWAS metadata (same source as Scan A) ----------------
+HUMAN_GWAS_META <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv"
+CSQTL_DIR       <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/cs_qtl/parasite_anchored"
+
+meta <- read_tsv(HUMAN_GWAS_META, show_col_types = FALSE) %>%
+  mutate(sample_id = str_to_upper(Sample),
+         sex = case_when(
+           sex %in% c("F","Female","female") ~ 1,
+           sex %in% c("M","Male","male")     ~ 2,
+           TRUE                              ~ NA_real_
+         )) %>%
+  # Manual fix: QEM714 has age but missing sex in gwas_metadata.tsv;
+  # clinical record indicates male. Applies to both Scan A and Scan B.
+  mutate(sex = if_else(sample_id == "QEM714" & is.na(sex), 2, sex)) %>%
+  distinct(sample_id, .keep_all = TRUE) %>%
+  select(sample_id, age, sex)
+
+# --- Bridge index from §1 -----------------------------------------------
+overlap <- read_tsv(file.path(CSQTL_DIR, "overlap_samples_index.tsv"),
+                    show_col_types = FALSE) %>%
+  mutate(sample_id = str_to_upper(sample_id))
+
+# --- Parasite PCs from §6 (partner-organism PCs for Scan B) -------------
+para_pcs <- read_tsv(file.path(CSQTL_DIR, "parasite_pcs_5.tsv"),
+                     show_col_types = FALSE) %>%
+  select(parasite_plink_id = IID, PC1, PC2, PC3, PC4, PC5)
+
+# --- Sensitivity comparator: FID + IID + age + sex ----------------------
+# FID/IID in host_plink_id space → matches Scan B test_snps + K0 (host BEDs).
+# fastLMM aligns subjects across pheno/covar/test_snps/K0 by IID; cross-organism
+# scans must therefore commit to one ID space per scan.
+covar_meta <- overlap %>%
+  left_join(meta, by = "sample_id") %>%
+  transmute(FID = host_plink_id,
+            IID = host_plink_id,
+            age, sex)
+
+stopifnot("Cohort size after metadata join" = nrow(covar_meta) == 213)
+stopifnot("Missing age or sex in cohort"    = !anyNA(covar_meta[, c("age","sex")]))
+
+write_tsv(covar_meta,
+          file.path(CSQTL_DIR, "csqtl_parasite_anchored_covariates_metadata.tsv"))
+
+# --- Primary: FID + IID + age + sex + 5 parasite PCs --------------------
+covar_5pc <- overlap %>%
+  left_join(meta,     by = "sample_id") %>%
+  left_join(para_pcs, by = "parasite_plink_id") %>%
+  transmute(FID = host_plink_id,
+            IID = host_plink_id,
+            age, sex, PC1, PC2, PC3, PC4, PC5)
+
+stopifnot("Missing PCs after join" = !anyNA(covar_5pc[, paste0("PC", 1:5)]))
+
+write_tsv(covar_5pc,
+          file.path(CSQTL_DIR, "csqtl_parasite_anchored_covariates_metadata_5pcs.tsv"))
+
+# Sanity peek
+cat("metadata covar  :", nrow(covar_meta), "rows ×", ncol(covar_meta), "cols\n")
+cat("5pc covar       :", nrow(covar_5pc),  "rows ×", ncol(covar_5pc),  "cols\n")
+```
+
+# 8 Parasite anchor genotype matrix
+
+Wide TSV: `FID, IID, <anchor_1>, <anchor_2>, ...` where each `<anchor_N>`
+column is the additive 0/1/2 genotype at one of the post-clump parasite
+lead SNPs.
+
+```{bash, eval = FALSE}
+# Extract anchor genotypes in additive (0/1/2) format
+plink --bfile $CSQTL_DIR/parasite_overlap \
+      --extract $CSQTL_DIR/parasite_anchor_lead_snps.txt \
+      --recode A \
+      --out    $CSQTL_DIR/parasite_anchors_raw
+```
+
+```{r, eval = FALSE}
+# Reshape PLINK --recode A output (FID IID PAT MAT SEX PHENOTYPE A1 ... An)
+# into the cs-QTL wide pheno matrix (FID IID A1 ... An).
+#
+# Canonical anchor naming:
+#   - PLINK --recode A appends the counted allele to each SNP column —
+#     e.g., `chr08:1671007` becomes `chr08:1671007_T`. Keep the suffix
+#     (preserves the allele code, makes the anchor ID self-describing).
+#   - Replace `:` with `_` so the anchor IDs are safe to use as Snakemake
+#     wildcards and file paths. Final form: `chr08_1671007_T`.
+# Sanity-check downstream that the Snakemake wildcards in
+# `cs_qtl_parasite_smk/Snakefile` match the matrix column names — i.e.,
+# no unexpected `:` left in any column header.
+
+library(tidyverse)
+CSQTL_DIR <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/cs_qtl/parasite_anchored"
+
+# Read PLINK --recode A output (FID IID PAT MAT SEX PHENOTYPE A1...An)
+raw <- read_table(file.path(CSQTL_DIR, "parasite_anchors_raw.raw"))
+
+raw <- raw %>%
+  select(-PAT, -MAT, -SEX, -PHENOTYPE) %>%
+  # Sanitise anchor column names: `:` → `_` so they're safe as Snakemake
+  # wildcards / file paths. PLINK --recode A appends `_<counted_allele>`
+  # already — that suffix stays (makes the anchor ID self-describing).
+  rename_with(~ str_replace_all(.x, ":", "_"), -c(FID, IID))
+
+# --- Cross-organism ID swap ---------------------------------------------
+# anchor_matrix FID/IID must match Scan B test_snps + K0 (host BEDs).
+# Translate parasite_plink_id → host_plink_id via overlap_samples_index.tsv.
+overlap <- read_tsv(file.path(CSQTL_DIR, "overlap_samples_index.tsv"),
+                    show_col_types = FALSE)
+
+raw <- raw %>%
+  inner_join(overlap %>% select(parasite_plink_id, host_plink_id),
+             by = c("IID" = "parasite_plink_id")) %>%
+  mutate(FID = host_plink_id,
+         IID = host_plink_id) %>%
+  select(-host_plink_id) %>%
+  relocate(FID, IID)
+
+stopifnot("Anchor matrix cohort size" = nrow(raw) == 213)
+
+write_tsv(raw, file.path(CSQTL_DIR, "parasite_anchor_matrix.tsv"))
+
+# Sanity peek
+cat("anchor matrix :", nrow(raw), "rows ×", ncol(raw), "cols\n")
+# Expect: 213 rows; cols = 2 (FID + IID) + N anchors (post-clump count from §5)
+```
+
+# 9 Invoke Snakemake
+
+```{bash, eval = FALSE}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/cs_qtl_v2/cs_qtl_parasite_smk
+
+# Local dry-run
+snakemake --configfile config/config.yaml -n
+
+# Gadi production (mirror of smk_host.pbs — qsub smk_parasite.pbs)
+snakemake --configfile config/config.yaml \
+          --profile config/pbs-submission \
+          --jobs 100 \
+          --keep-going \
+          --latency-wait 10
+```
+
+# 10 Post-processing
+
+Five outputs per design v6 §9:
+
+1. `parasite_anchored_lambda_per_anchor.tsv` — calibration diagnostic per anchor
+2. `parasite_anchored_sig.tsv` — significant hits across all anchors, long format
+3. `parasite_anchored_suggestive.tsv` — suggestive hits across all anchors, long format
+4. `parasite_anchored_sig_clumped.tsv` — sig hits LD-clumped per anchor on the
+   host BED → one row per independent (anchor × host-locus) pair
+5. `parasite_anchored_summary.txt` — top-line counts + λ distribution
+
+Per-test thresholds: `sig = 0.05 / n_snps_tested` (Bonferroni),
+`suggestive = 1 / n_snps_tested`. See Scan A §10 threshold note for
+full rationale.
+
+```{r, eval = FALSE}
+library(tidyverse)
+
+CSQTL_DIR <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/cs_qtl/parasite_anchored"
+RESULTS   <- file.path(CSQTL_DIR, "results", "parasite_anchored")
+
+# ---- 1. Lambda per anchor ---------------------------------------------
+lambda_files <- list.files(RESULTS, pattern = "^lambda_.*\\.txt$", full.names = TRUE)
+lambdas <- tibble(
+  anchor = basename(lambda_files) %>% str_remove("^lambda_") %>% str_remove("\\.txt$"),
+  lambda = map_dbl(lambda_files, ~ {
+    v <- readLines(.x, warn = FALSE)
+    v <- v[nzchar(v)][1]
+    as.numeric(v)
+  })
+) %>%
+  arrange(desc(lambda))
+
+write_tsv(lambdas, file.path(CSQTL_DIR, "parasite_anchored_lambda_per_anchor.tsv"))
+
+# ---- 2. Combined sig hits ---------------------------------------------
+# Force col_types = "c" at read time + type_convert() after bind: per-file
+# type inference drifts (sid_index goes <chr> when a file has very few rows,
+# <dbl> when many) and breaks bind_rows. Reading as character then re-typing
+# once across the combined frame avoids the drift.
+sig_files <- list.files(RESULTS, pattern = "^sig_snps_.*\\.txt$", full.names = TRUE)
+sig <- map_dfr(sig_files, function(f) {
+  anc <- basename(f) %>% str_remove("^sig_snps_") %>% str_remove("\\.txt$")
+  read_tsv(f, show_col_types = FALSE, col_types = cols(.default = "c")) %>%
+    mutate(anchor = anc, scan = "parasite_anchored")
+}) %>%
+  type_convert(guess_integer = TRUE)
+write_tsv(sig, file.path(CSQTL_DIR, "parasite_anchored_sig.tsv"))
+
+# ---- 3. Combined suggestive hits --------------------------------------
+sug_files <- list.files(RESULTS, pattern = "^suggestive_snps_.*\\.txt$", full.names = TRUE)
+sug <- map_dfr(sug_files, function(f) {
+  anc <- basename(f) %>% str_remove("^suggestive_snps_") %>% str_remove("\\.txt$")
+  read_tsv(f, show_col_types = FALSE, col_types = cols(.default = "c")) %>%
+    mutate(anchor = anc, scan = "parasite_anchored")
+}) %>%
+  type_convert(guess_integer = TRUE)
+write_tsv(sug, file.path(CSQTL_DIR, "parasite_anchored_suggestive.tsv"))
+
+# ---- 4. LD-clump sig hits on host BED (per anchor) --------------------
+# Clump on the host BED (test_snps organism for Scan B). r²/kb match the
+# host-scale clump used in Scan A §5 for host anchor selection.
+
+clump_one_anchor <- function(anchor_name, anchor_sig_df) {
+  if (nrow(anchor_sig_df) == 0) return(NULL)
+  if (nrow(anchor_sig_df) == 1) {
+    return(anchor_sig_df %>% mutate(n_in_clump = 1L, clump_lead = TRUE))
+  }
+
+  tmp_in  <- file.path(CSQTL_DIR, paste0("tmp_clump_in_",  anchor_name, ".tsv"))
+  tmp_out <- file.path(CSQTL_DIR, paste0("tmp_clump_out_", anchor_name))
+
+  anchor_sig_df %>%
+    transmute(SNP, P = PValue) %>%
+    write_tsv(tmp_in)
+
+  system2("plink", c(
+    "--bfile",     file.path(CSQTL_DIR, "host_overlap"),
+    "--clump",     tmp_in,
+    "--clump-p1",  "1",
+    "--clump-p2",  "1",
+    "--clump-r2",  "0.2",
+    "--clump-kb",  "500",      # host-scale window (matches Scan A §5)
+    "--out",       tmp_out
+  ), stdout = FALSE, stderr = FALSE)
+
+  clumped_path <- paste0(tmp_out, ".clumped")
+  if (!file.exists(clumped_path)) {
+    file.remove(list.files(CSQTL_DIR,
+                           pattern = paste0("^tmp_clump_(in_|out_)", anchor_name),
+                           full.names = TRUE))
+    return(anchor_sig_df %>% mutate(n_in_clump = 1L, clump_lead = TRUE))
+  }
+
+  clumped <- read_table(clumped_path, show_col_types = FALSE) %>%
+    transmute(SNP, n_in_clump = TOTAL + 1L, clump_lead = TRUE)
+
+  file.remove(list.files(CSQTL_DIR,
+                         pattern = paste0("^tmp_clump_(in_|out_)", anchor_name),
+                         full.names = TRUE))
+
+  anchor_sig_df %>%
+    left_join(clumped, by = "SNP") %>%
+    mutate(clump_lead = !is.na(clump_lead))
+}
+
+sig_clumped <- sig %>%
+  group_split(anchor) %>%
+  map_dfr(~ clump_one_anchor(unique(.x$anchor), .x)) %>%
+  arrange(anchor, PValue)
+
+sig_clumped_leads <- sig_clumped %>% filter(clump_lead)
+write_tsv(sig_clumped,       file.path(CSQTL_DIR, "parasite_anchored_sig_clumped.tsv"))
+write_tsv(sig_clumped_leads, file.path(CSQTL_DIR, "parasite_anchored_sig_clumped_leads.tsv"))
+
+# ---- 5. Methods-note summary ------------------------------------------
+summary_lines <- c(
+  sprintf("# cs-QTL Scan B (parasite-anchored) — post-processing summary"),
+  sprintf("# Generated: %s", format(Sys.time(), "%Y-%m-%d %H:%M %Z")),
+  "",
+  sprintf("Cohort                       : n = %d", 213),
+  sprintf("Anchors tested               : %d", nrow(lambdas)),
+  sprintf("Anchors with ≥1 sig hit      : %d", n_distinct(sig$anchor)),
+  sprintf("Total sig hits (raw)         : %d", nrow(sig)),
+  sprintf("Total sig hits (LD-clumped)  : %d", nrow(sig_clumped_leads)),
+  sprintf("Total suggestive hits        : %d", nrow(sug)),
+  "",
+  sprintf("Lambda median                : %.3f", median(lambdas$lambda, na.rm = TRUE)),
+  sprintf("Lambda IQR                   : %.3f – %.3f",
+          quantile(lambdas$lambda, 0.25, na.rm = TRUE),
+          quantile(lambdas$lambda, 0.75, na.rm = TRUE)),
+  sprintf("Lambda range                 : %.3f – %.3f",
+          min(lambdas$lambda, na.rm = TRUE),
+          max(lambdas$lambda, na.rm = TRUE)),
+  sprintf("Anchors with λ > 1.15        : %d", sum(lambdas$lambda > 1.15, na.rm = TRUE)),
+  sprintf("Anchors with λ < 0.85        : %d", sum(lambdas$lambda < 0.85, na.rm = TRUE)),
+  "",
+  "# Strongest hit per anchor (top 10 by p, post-clump)",
+  sig_clumped_leads %>%
+    group_by(anchor) %>%
+    slice_min(PValue, n = 1) %>%
+    ungroup() %>%
+    arrange(PValue) %>%
+    slice_head(n = 10) %>%
+    transmute(line = sprintf("  %-22s  %-30s  p = %.2e  beta = %+.3f",
+                             anchor, SNP, PValue, SnpWeight)) %>%
+    pull(line)
+)
+
+writeLines(summary_lines, file.path(CSQTL_DIR, "parasite_anchored_summary.txt"))
+cat(paste(summary_lines, collapse = "\n"), "\n")
+```
+
+> Cross-scan replication step lives in `cs_qtl_v2/scripts/cross_scan_replication.R`
+> (TODO — write after both scans complete). Pairs
+> `host_anchored_sig_clumped_leads.tsv` with `parasite_anchored_sig_clumped_leads.tsv`
+> and emits `cs_qtl_v2/cross_scan_replication.tsv`.

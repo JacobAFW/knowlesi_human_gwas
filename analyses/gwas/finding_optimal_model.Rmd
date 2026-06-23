@@ -1,0 +1,1731 @@
+# Run fastLMM (GWAS) 
+
+```{bash,eval=F}
+module load bcftools/1.12
+module load java/jdk-8.40 
+module load R/4.3.1 
+export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+
+source /g/data/pq84/python-3.9.2/bin/activate
+export PATH=$PATH:/g/data/pq84/bin/admixture_linux-1.3.0/
+
+FASTA="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/ref_genomes/human/GRCh38.p14/ncbi_dataset/data/GCF_000001405.40/"
+VCF="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export"
+REGIONS_TO_MASK=""
+
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir
+```
+
+# Process axiom array data
+
+# Fill tags with bcftools
+
+```{bash,eval=F}
+bcftools +fill-tags $VCF/reccommended.vcf -Oz -o analyses/reccomended_tags.vcf.gz -- -t AF,AC,AN,MAF,NS
+```
+
+
+# Normalise VCF & convert vcf > bcf > plink
+
+**Index reference if needed - /g/data/pq84/malaria/helpful_scripts/index_references.sh**
+
+**Exclude problematic SNPs**
+
+**Exclude control samples**
+
+```{bash,eval=F}
+bcftools view -v snps reccomended_tags.vcf.gz | \
+  sed 's/AD,Number=R/AD,Number=./' | \
+  bcftools norm -m-any | \
+  bcftools annotate -Ob -x ID -I +'%CHROM:%POS:%REF:%ALT:%ID' \
+  > reccomended_tags.bcf
+
+bcftools view reccomended_tags.vcf.gz | grep '#CHROM' | tail -n 1 | tr '\t' '\n' | tail -n+10 | awk '{print $1 "\t" $1}' > sample_order.txt
+
+plink --bcf reccomended_tags.bcf \
+  --autosome \
+  --keep-allele-order \
+  --vcf-idspace-to _ \
+  --double-id \
+  --allow-extra-chr 0 \
+  --make-bed \
+  --indiv-sort file sample_order.txt \
+  --bcf-half-call h \
+  --out tmp_bcf
+
+
+
+
+bcftools view reccomended_tags.vcf.gz | head -n 100 | grep 'CHROM' | tr '\t' '\n' | grep -v 'Control' | tail -n+11 > filter_samples.txt
+bcftools norm -m-any reccomended_tags.vcf.gz | bcftools view -o reccomended_tags_norm_subset.vcf.gz - -S filter_samples.txt
+
+bcftools view reccomended_tags_norm_subset.vcf.gz | grep '#CHROM' | tail -n 1 | tr '\t' '\n' | tail -n+10 | awk '{print $1 "\t" $1}' > sample_order.txt
+
+
+plink --vcf reccomended_tags_norm_subset.vcf.gz \
+  --autosome \
+  --keep-allele-order \
+  --vcf-idspace-to _ \
+  --double-id \
+  --allow-extra-chr 0 \
+  --make-bed \
+  --indiv-sort file sample_order.txt \
+  --vcf-half-call h \
+  --out hg
+```
+
+
+## Calculate minor allele frequency, genotypic missingness, heterozygous calls
+
+```{bash,eval=F}
+plink --bfile hg \
+  --freq \
+  --missing \
+  --het \
+  --allow-no-sex \
+  --out hg
+```
+
+ - N_MISS = Number of missing SNPs
+ - N_GENO = Number of non-obligatory missing genotypes
+ - F_MISS = Proportion of missing SNPs
+
+## Plot distribution of MAF and genotypic missingness
+
+```{bash,eval=F}
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/maf_dist.R
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/miss_dist.R
+```
+
+```{R,eval=F}
+library(tidyverse)
+library(janitor)
+
+read.table("hg.het") %>%
+    row_to_names(1) %>% 
+    mutate_at(vars("F", "N(NM)", "E(HOM)", "O(HOM)"), as.numeric) %>% 
+    rename_with(~ str_remove_all(., "[\\(\\)\\[\\]\\{\\}]")) %>%
+    summarise(obs_hom_count = mean(OHOM), exp_hom_count = mean(EHOM), n_geno = mean(NNM), inbreeding = mean(F), het_count = mean(NNM) - mean(OHOM)) 
+```
+
+## Apply filters for missingess, HW, MAF, and LD
+
+ - first recode creates the intial .map and .ped files
+ - recode generates new .ped and .map files
+ - --make-bed generates .bed, .bim and .fam files
+ - -mind filters per sample (missingness)
+ - -geno filters per variant (missingness)
+
+**FILTERED:**
+ - exclude variants with > 20% missing alleles
+ - exclude variants with minor allele frequencies < 5%
+ - exclude samples with > 5% missing alleles
+
+Values selected based on the distrbutions plotted previously.
+
+MAF (=Minor Allele Frequency) = P(geno=1, Aa)x0.5 + P(geno=2, aa)
+
+**Testing HW**
+plink --bfile hg --hwe 1e-6 --make-bed --out hg_hw
+plink --bfile hg --hwe 1e-4 --make-bed --out hg_hw_2
+
+Remove 2K (1e-6) and 6K (1e-4) variants
+
+```{bash,eval=F}
+plink --bfile hg --recode --set-hh-missing --out cleaned
+plink --file cleaned --geno 0.2 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --file cleaned --mind 0.2 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --bfile cleaned --hwe 1e-6 --make-bed --out hw
+plink --bfile hw --recode --out hw
+plink --file hw --maf 0.05 --make-bed --out hw_maf
+plink --bfile hw_maf --recode --out hw_maf
+plink --file hw_maf --indep-pairwise 50 5 0.5 --out hw_maf_ld
+plink --bfile hw_maf --recode --make-bed --exclude hw_maf_ld.prune.out --out hw_maf_ld
+```
+
+```{bash,eval=F}
+plink --file hw --maf 0.1 --make-bed --out hw_maf10
+plink --bfile hw_maf10 --recode --out hw_maf10
+plink --file hw_maf10 --indep-pairwise 50 5 0.5 --out hw_maf10_ld
+plink --bfile hw_maf10 --recode --make-bed --exclude hw_maf10_ld.prune.out --out hw_maf10_ld
+```
+201652 variants and 2156 people pass filters and QC.
+
+# Run PCA, NJT and ADMIXTURE
+
+# ADMIXTURE
+
+ADMIXTURE is a clustering software that infers populations and ancestries. It requires unlinked SNPs in PLINK format, specifically the .bed (binary allelic genotype table) file as input. Here we used the "cleaned.bim" file previously created (filtered for MAF and GM).
+
+**NB** ADMIXTURE does not accept chromosome names that are not human chromosomes and so make sure the first column is 0.
+
+Steps:
+    - identify the best K value = the number of ancestral populations you believe to be present. From the previous analyses it looks like there is 3 (Mn, Mf and Peninsular), however, you can run several and then compare.
+    - collect the cv errors 
+    - plot the results in R
+
+```{bash,eval=F}
+export PATH=$PATH:/g/data/pq84/bin/admixture_linux-1.3.0/
+mkdir admixture
+
+for i in {1..5}
+    do admixture --cv hw_maf_ld.bed $i > admixture/log${i}.out
+done
+
+mv *P *Q admixture
+
+cd admixture
+
+awk '/CV/ {print $3,$4}' *out | cut -c 4,7-20 > Pk.cv.error
+```
+
+## Use PLINK to create PCA and MDS data, and a distance matrix (identity-by-state)
+
+The different functions:
+    --cluster is MDS
+    --distance is identity by state
+    --genome is identity by decent
+        unbounded - "The underlying P(IBD=0/1/2) estimator sometimes yields numbers outside the range [0,1]; by default, these are clipped. The 'unbounded' modifier turns off this clipping."
+        nudge - "Then, if PI_HAT2 < P(IBD=2), 'nudge' adjusts the final estimates to P(IBD=0) := (1-p2), P(IBD=1) := 2p(1-p), and P(IBD=2) := p2, where p is the current PI_HAT."
+
+```{bash,eval=F}
+plink --bfile hw_maf_ld --cluster --mds-plot 10 --out Pk
+plink --bfile hw_maf_ld --pca --out Pk
+plink --bfile hw_maf_ld --distance square --out Pk
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/ordination_plots.R
+```
+
+# Add metadata
+
+```{bash,eval=F}
+grep '#CHROM' $VCF/reccommended.vcf | sed 's/.CEL//g' | tr '\t' '\n' | sed 's/.*WES//g' | sed 's/.*_//g' | tail -n+10 > samples.txt
+```
+
+```{R,eval=F}
+library(tidyverse)
+library(janitor)
+library(readxl)
+
+full_data <- read.table("samples.txt") %>%
+    filter(!grepl("Control", V1)) %>% 
+    rename(Sample = V1) %>%
+    mutate(Sample = str_to_upper(Sample)) %>%
+    left_join(
+        read_csv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/full_dataset_011223.csv") %>%
+            select(studycode, sevemal, parasitemia, age, sex) %>%
+            rename(Sample = studycode) %>%
+            mutate(Sample = str_to_upper(Sample))
+    ) %>%
+    mutate(sevemal = ifelse(grepl("Um", sevemal), "Um", 
+        ifelse(sevemal == "1" | grepl("Sm", sevemal), "Sm",
+        ifelse(sevemal == "0"| grepl("Um", sevemal), "Um", .$sevemal)))) 
+
+# Controls    
+control_data <- full_data %>%
+    #filter(is.na(parasitemia) & is.na(sevemal)) %>% 
+    filter(grepl("QEC", Sample)) %>% 
+    select(!c(sevemal, parasitemia)) %>% 
+    left_join(
+        read_xlsx("QECK_QEC_QECF_controls_combined_3.2.21.xlsx") %>%
+            add_column(sevemal = "Control") %>%
+            add_column(parasitemia = NA) %>%
+            select(code, sevemal, parasitemia, age, sex) %>%
+            rename(Sample = code)
+    ) %>%
+    add_column(case = "Control") 
+
+
+# Case Control - controls and cases
+cc_data <- full_data %>%
+    filter(grepl("CCK", Sample) | grepl("CCM", Sample)) %>%
+    select(Sample) %>%
+    left_join(
+        read_xlsx("A_CC_master_19.6.16.xlsx") %>%
+            rename(Sample = studyid)
+    ) %>%
+    select(Sample, case, code, gend, age, pc, sevemal) %>%
+    mutate(sample2 = code) %>% 
+    rename(sevemal2 = sevemal) %>%
+    left_join(
+        read_csv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/full_dataset_011223.csv") %>%
+            select(studycode, sevemal, parasitemia, age) %>%
+            rename(sample2 = studycode) %>%
+            mutate(sample2 = str_to_upper(sample2))
+    ) %>% 
+    mutate(parasitemia = ifelse(is.na(parasitemia), pc, parasitemia)) %>%
+    mutate(sevemal = ifelse(is.na(sevemal), sevemal2, sevemal)) %>%
+    mutate(sevemal = ifelse(grepl("Um", sevemal), "Um", 
+        ifelse(sevemal == "1" | grepl("Sm", sevemal), "Sm",
+        ifelse(sevemal == "0"| grepl("Um", sevemal), "Um", .$sevemal)))) %>%
+    mutate(sex = ifelse(grepl("F", gend), "F", ifelse(grepl("M", gend), "M", gend))) %>% 
+    select(Sample, case, sevemal, parasitemia, age, sex)
+
+# join back to full_data to see what is still missing
+
+complete_data <- full_data %>% 
+    na.omit() %>%
+    add_column(case = "Case") %>% 
+    rbind(control_data) %>% 
+    rbind(cc_data)
+
+hospcount_data <- full_data %>%
+    select(Sample) %>%
+    anti_join(
+        complete_data %>% 
+            select(Sample), 
+        "Sample") %>% 
+    left_join(
+        read_xlsx("Sabah_MASTER_patientsummary_22.2.23.xlsx") %>%
+            select(code, sevmal_baseline, hospcount, age, sex) %>% # samples that don't have study parasitemia and so we use hosp count
+            rename(Sample = code, sevemal = sevmal_baseline, parasitemia = hospcount) 
+    ) %>%
+    mutate(sevemal = ifelse(grepl("Um", sevemal), "Um",
+        ifelse(grepl("Sm", sevemal), "Sm", sevemal))) %>%
+    add_column(case = "Case")
+
+complete_data <- complete_data %>% 
+    rbind(
+        hospcount_data %>%
+            filter(!is.na(parasitemia)) 
+        ) 
+
+ic_data <- full_data %>%
+    select(Sample, sevemal, parasitemia, age, sex) %>%
+    anti_join(
+        complete_data %>% 
+            select(Sample), 
+        "Sample") %>% 
+    select(-parasitemia) %>%
+    left_join(
+        read_xlsx("Sabah_MASTER_patientsummary_22.2.23.xlsx") %>%
+            select(code, icnum) %>%
+            rename(Sample = code) 
+    )  %>% 
+    mutate(icnum = ifelse(grepl("NA", icnum), NA, icnum)) %>%
+    left_join(
+        read_xlsx("SMS_Single_Mastersheet-06-02-2022.xlsx", sheet = 4) %>%
+            select(nt_ic, idskks_parasitecount) %>% 
+            rename(icnum = nt_ic, parasitemia = idskks_parasitecount) %>% 
+            mutate(icnum = ifelse(grepl("NA", icnum), NA, icnum)), na_matches = "never"
+    ) %>%
+    select(!icnum) %>%
+    add_column(case = "Case")
+
+complete_data <- complete_data %>% 
+    rbind(ic_data) %>%
+    filter(!is.na(age))
+
+
+# adding updated controls
+updated_controls <- full_data %>%
+    select(Sample, sevemal, parasitemia, age, sex) %>%
+    anti_join(
+        complete_data %>% 
+            select(Sample), 
+        "Sample") %>% 
+    select(Sample) %>%
+    left_join(
+        read_xlsx("QECK_QEC_QECF_controls_combined_19.6.24.xlsx") %>% 
+                select(code, age, sex) %>%
+                rename(Sample = code) 
+    ) %>%
+    mutate(sex = ifelse(grepl("F", sex), "F", ifelse(grepl("M", sex), "M", NA))) %>%
+    add_column(sevemal = "Control") %>%
+    add_column(parasitemia = NA) %>%
+    add_column(case = "Control") 
+
+complete_data <- complete_data %>% 
+    rbind(updated_controls) %>%
+    arrange(sevemal) %>%
+    mutate(sevemal = ifelse(grepl("UM", sevemal), "Um", 
+        ifelse(grepl("SM", sevemal), "Sm", sevemal))) %>%
+    mutate(sevemal = ifelse(case == "Control", "Control", sevemal)) 
+
+complete_data %>%
+    write_tsv("gwas_metadata.tsv")
+
+# alpha globin - subset that has alpha globin values
+read_xlsx("Alpha_globin_metadata_for_Hans_23.3.23.xlsx") %>%
+    select(code, hba37, hba42, hbacs) %>%
+    rename(Sample = code) %>%
+    left_join(complete_data) %>% 
+    filter(!is.na(case)) %>%
+    write_tsv("gwas_metadata_hba.tsv")
+```
+
+
+
+# Using Anto's patched warped LMM
+
+## Quick & Dirty
+
+## Move appropriate files over and add metadata to cleaned PLINK fam and generate list of samples to exlcude (no metadata)
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/warpedLMM/warpedLMM/data/
+
+mkdir -p human/geno_5/MAF_5 
+
+cp /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/hw_maf* human/geno_5/MAF_5
+
+cd human/geno_5/MAF_5 
+```
+
+### To get original copy of fam file
+cp hw_maf_ld_backup.fam hw_maf_ld.fam
+
+### To re-generate fam file
+cp hw_maf_ld_backup.fam hw_maf_ld.fam
+
+## Metadata
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+
+gwas_metadata <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv")
+
+Plink_fam <- read.table("hw_maf_ld.fam", sep =" ") %>% 
+    mutate(Sample = str_remove(V1, ".*WES")) %>% 
+    mutate(Sample = str_remove(Sample, ".CEL")) %>%
+    mutate(Sample = str_remove(Sample, ".*_")) %>% 
+    left_join(gwas_metadata) %>% 
+    select(-Sample) %>%
+    select(1:5, parasitemia)
+
+# updated fam file
+write.table(Plink_fam, "hw_maf_ld.fam", quote = FALSE, sep = " ", col.names = FALSE, row.names = FALSE)
+
+# samples to exclude
+Plink_fam %>% 
+    mutate(parasitemia = as.numeric(as.character(parasitemia))) %>% 
+    filter(is.na(parasitemia)) %>% 
+    unique() %>%
+    write_tsv("samples_to_exclude.tsv", col_names=F)
+```
+
+```{bash,eval=F}
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude.tsv --out warpedLMM
+plink --file warpedLMM --indep-pairwise 50 5 0.5 --out warpedLMM_ld
+plink --bfile warpedLMM --recode --make-bed --exclude warpedLMM_ld.prune.out --out warpedLMM_ld
+cat warpedLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > warpedLMM_clean.fam
+
+cd /g/data/pq84/malaria/warpedLMM-py3
+
+python3 -m warpedlmm /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5/warpedLMM.bed \
+    /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5/warpedLMM_clean.fam \
+    --k0-snp-file /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5/warpedLMM_ld.bed \
+    --output_directory /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5 
+
+cd /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5
+
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
+```
+
+
+## Adding in covariates
+
+
+### To re-generate fam file
+cp hw_maf_ld_backup.fam hw_maf_ld.fam
+
+## Metadata
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+
+gwas_metadata <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv")
+
+Plink_fam <- read.table("hw_maf_ld.fam", sep =" ") %>% 
+    mutate(Sample = str_remove(V1, ".*WES")) %>% 
+    mutate(Sample = str_remove(Sample, ".CEL")) %>%
+    mutate(Sample = str_remove(Sample, ".*_")) %>% 
+    left_join(gwas_metadata) %>% 
+    select(-Sample) %>%
+    select(1:5, parasitemia)
+
+# updated fam file
+write.table(Plink_fam, "hw_maf_ld.fam", quote = FALSE, sep = " ", col.names = FALSE, row.names = FALSE)
+
+# samples to exclude
+Plink_fam %>% 
+    mutate(parasitemia = as.numeric(as.character(parasitemia))) %>% 
+    filter(is.na(parasitemia)) %>% 
+    unique() %>%
+    write_tsv("samples_to_exclude.tsv", col_names=F)
+```
+
+```{bash,eval=F}
+plink --bfile hw_maf_ld --recode --make-bed --remove samples_to_exclude.tsv --out warpedLMM
+cat warpedLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > warpedLMM_clean.fam
+
+cd /g/data/pq84/malaria/warpedLMM-py3
+
+python3 -m warpedlmm /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5/warpedLMM.bed \
+    /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5/warpedLMM_clean.fam \
+    --k0-snp-file /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5/warpedLMM.bed \
+    --output_directory /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5_covariates  
+
+cd /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/geno_5/MAF_5
+
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
+```
+
+
+# LOOK AT OG documentation (parasite) to see if we can use the same approach
+
+
+#####################################################################################################################################
+
+# Applying the framework above to severity - fastLMM
+# Bringing in LD and comparing different SNP combinations
+
+# Geno 5 and sample 5
+
+## Set up PLINK inputs - use data generated for warppedLMM
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses
+
+mkdir -p fastLMM/severity_updated_framework/geno_5/MAF_5
+
+cp hw_maf* fastLMM/severity_updated_framework/geno_5/MAF_5
+```
+
+## Repeat below in appropriate directories
+
+cd fastLMM/severity_updated_framework/geno_5/MAF_5
+
+
+## Metadata
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+
+gwas_metadata <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv")
+
+Plink_fam <- read.table("hw_maf.fam", sep =" ") %>% 
+    mutate(Sample = str_remove(V1, ".*WES")) %>% 
+    mutate(Sample = str_remove(Sample, ".CEL")) %>%
+    mutate(Sample = str_remove(Sample, ".*_")) %>% 
+    left_join(gwas_metadata) %>% 
+    select(-Sample) %>%
+    select(1:5, sevemal) %>%
+    mutate(sevemal = ifelse(grepl("Control", sevemal), 1, 
+        ifelse(grepl("Um", sevemal), 2, 
+        ifelse(grepl("Sm", sevemal), 3, 0))))
+
+# updated fam file
+write.table(Plink_fam, "hw_maf.fam", quote = FALSE, sep = " ", col.names = FALSE, row.names = FALSE)
+
+# samples to exclude
+Plink_fam %>% 
+    mutate(sevemal = as.numeric(as.character(sevemal))) %>% 
+    filter(is.na(sevemal)) %>% 
+    unique() %>%
+    write_tsv("samples_to_exclude.tsv", col_names=F)
+
+# covariates - population based on admixture
+read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/outputs/admix_clusters.tsv") %>%
+    mutate(Cluster = as.numeric(str_remove(Cluster, "K"))) %>%
+    mutate(Sample2 = Sample) %>%
+    select(Sample, Sample2, Cluster) %>%
+    write_tsv("cluster_multi_column_covar.fam", col_names=F)
+```
+
+### To get original copy of fam file
+cp hw_maf_backup.fam hw_maf.fam
+
+### To re-generate fam file
+cp hw_maf_backup.fam hw_maf.fam
+
+# Generate recoded data for fastLMM input
+
+```{bash,eval=F}
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude.tsv --out fastLMM
+plink --file fastLMM --indep-pairwise 50 5 0.5 --out fastLMM_ld
+plink --bfile fastLMM --recode --make-bed --exclude fastLMM_ld.prune.out --out fastLMM_ld
+cat fastLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_clean.fam
+
+python3 /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/fastlmm_hg.py 
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_hg.R
+
+rm -f cleaned* fast* cluster* plink*
+```
+
+# Script to run fastLMM in python (done above)
+
+```{python,eval=F}
+# Import tools
+import numpy as np # type: ignore
+from fastlmm.association import single_snp # type: ignore
+from fastlmm.association import single_snp_linreg # type: ignore
+from fastlmm.util import example_file # type: ignore
+import pandas as pd # type: ignore
+import os
+
+# Define data paths for fast LMM function arguments
+bed_path = 'fastLMM.bed'
+pheno_path = 'fastLMM_clean.fam'
+covar_fam = 'cluster_multi_column_covar.fam'
+ld_bed = 'fastLMM_ld.bed'
+
+################################################################################################################
+
+# Run gwas - single_snp_linreg
+gwas_results = single_snp_linreg(bed_path, pheno_path, count_A1=True)
+gwas_results.to_csv('testing.tsv', sep = '\t')
+
+gwas_results = single_snp_linreg(bed_path, pheno_path, covar=covar_fam, count_A1=True)
+gwas_results.to_csv('testing_cluster.tsv', sep = '\t')
+
+# Run gwas with distance matrix
+
+# Run gwas with standard distance matrix
+gwas_results = single_snp(bed_path, pheno_path, K0=bed_path, count_A1=True).sort_values('PValue')
+gwas_results.to_csv('testing_K0.tsv', sep = '\t')
+
+gwas_results =  single_snp(bed_path, pheno_path, K0=bed_path, covar=covar_fam, count_A1=True).sort_values('PValue')
+gwas_results.to_csv('testing_K0_cluster.tsv', sep = '\t')
+
+# Run gwas with LD pruned distance matrix
+gwas_results = single_snp(bed_path, pheno_path, K0=ld_bed, count_A1=True).sort_values('PValue')
+gwas_results.to_csv('testing_K0_ld.tsv', sep = '\t')
+
+gwas_results =  single_snp(bed_path, pheno_path, K0=ld_bed, covar=covar_fam, count_A1=True).sort_values('PValue')
+gwas_results.to_csv('testing_K0_ld_cluster.tsv', sep = '\t')
+
+```
+
+# Script to generate plots in R (done above)
+
+```{R,eval=F}
+#!/usr/bin/Rscript 
+#!/usr/bin/env R 4.3.1
+
+# Packages
+library(tidyverse)
+library(data.table)
+library(scales)
+library(QCEWAS)
+library(ggExtra)
+
+# LD-based p-value threshold
+p_cutoff <- read.table("fastLMM_ld.bim") %>%
+    nrow()
+p_cutoff <- 0.05/p_cutoff
+
+# Manhattan
+my_manhattan <- function(gwasResults){
+    gwasResults %>%
+    mutate(Chr = as.factor(as.numeric(as.character(Chr)))) %>% 
+    select(-SNP) %>%
+    arrange(Chr, ChrPos) %>%
+    add_column(SNP = 1:nrow(.)) %>%
+        ggplot(aes(x = SNP, y = -log10(PValue), colour = Chr)) +
+        geom_point() + 
+        geom_hline(yintercept = -log10(p_cutoff), linetype = 2) + # adjusting the threshold assuming strong LD (up to 500 bases)
+        theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+        scale_colour_viridis_d() 
+}
+
+#QQ Plot
+my_qq_plot <- function(gwasResults) {
+    pvector <- gwasResults %>%
+        filter(PValue > 0 & PValue < 1 & !is.na(PValue) & !is.nan(PValue) & is.finite(PValue)) %>%
+        pull(PValue) 
+
+    o = -log10(sort(pvector, decreasing = FALSE))
+    e = -log10(ppoints(length(pvector)))
+
+    tmp_plot <- as.data.frame(o) %>%
+        cbind(
+            as.data.frame(e)
+        ) %>% 
+        ggplot(aes(x = e, y = o)) +
+        geom_point(colour = "#1F968BFF") + 
+        xlab(expression(Expected ~ ~-log[10](italic(p)))) +
+        ylab(expression(Observed ~ ~-log[10](italic(p)))) +
+        geom_abline(colour = "#440154FF") 
+
+    ggMarginal(tmp_plot, type = "histogram", bins = 50)
+}
+
+#lambda
+my_lambda <- function(gwasResults){
+    gwasResults %>% 
+        select(PValue) %>% 
+        na.omit() %>%
+        pull() %>%
+        P_lambda() 
+}
+
+# Pulling it all together
+my_gwas_outputs <- function(file_path){
+    gwasResults <- read_tsv(file_path) %>%
+        mutate(Chr = as.factor(Chr), 
+            SNP = str_remove(SNP, "ordered_PKNH_"),
+            SNP = str_remove(SNP, "new"),
+            SNP = as.factor(SNP)) 
+
+    man_ggplot <- my_manhattan(gwasResults)
+    ggsave(paste0("manhattan_", str_remove(file_path, ".tsv"), ".png"), dpi = 300, width = 20, man_ggplot)
+
+    qq_ggplot <- my_qq_plot(gwasResults)
+    ggsave(paste0("qq_", str_remove(file_path, ".tsv"), ".png"), dpi = 300, qq_ggplot)
+
+    my_lambda(gwasResults) %>%
+        write.table(paste0("lambda_", str_remove(file_path, ".tsv"), ".txt"), col.names = FALSE, sep = "\t") 
+
+    gwasResults %>% 
+        filter(PValue < p_cutoff) %>%
+        write.table(paste0("sig_snps_", str_remove(file_path, ".tsv"), ".txt"), col.names = FALSE, sep = "\t") 
+}
+
+gwasResults_path_list <- list.files(pattern="^testing") 
+
+for (i in gwasResults_path_list){
+    my_gwas_outputs(paste0(i))
+}
+
+```
+
+# Get gene annotations from annotated VCF
+
+```{bash,eval=F}
+awk '{print $4}' sig_snps_testing_K0_ld.txt | sed -e 's/"//g' > grep_patterns.txt
+bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sig_snps_testing_K0_ld_annotation.txt
+```
+
+
+
+# Try with covariates - fastLMM
+
+## this will be temp and we can integrate it above once we have all metadata
+
+
+## Set up PLINK inputs - use data generated for warppedLMM
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses
+
+mkdir -p fastLMM/severity_updated_framework/geno_5/MAF_5/covariates
+
+cd fastLMM/severity_updated_framework/geno_5/MAF_5
+```
+
+## Repeat below in appropriate directories
+
+
+## Metadata
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+
+gwas_metadata <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv")
+
+Plink_fam <- read.table("hw_maf.fam", sep =" ") %>% 
+    mutate(Sample = str_remove(V1, ".*WES")) %>% 
+    mutate(Sample = str_remove(Sample, ".CEL")) %>%
+    mutate(Sample = str_remove(Sample, ".*_")) %>% 
+    left_join(gwas_metadata) %>% 
+    select(-Sample) %>%
+    select(1:5, sevemal) %>%
+    mutate(sevemal = ifelse(grepl("Control", sevemal), 1, 
+        ifelse(grepl("Um", sevemal), 2, 
+        ifelse(grepl("Sm", sevemal), 3, 0))))
+
+# updated fam file
+write.table(Plink_fam, "covariates/hw_maf.fam", quote = FALSE, sep = " ", col.names = FALSE, row.names = FALSE)
+
+# covariates - population based on admixture
+covaraite_data <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/outputs/admix_clusters.tsv") %>%
+    mutate(Cluster = as.numeric(str_remove(Cluster, "K"))) %>%
+    mutate(Sample_bkup = Sample) %>%
+    mutate(Sample = str_remove(Sample, ".*WES")) %>% 
+    mutate(Sample = str_remove(Sample, ".CEL")) %>%
+    mutate(Sample = str_remove(Sample, ".*_")) %>%
+    left_join(gwas_metadata) %>%
+    select(-c("parasitemia", "sevemal", "Sample")) %>%
+    na.omit() %>%
+    mutate(sex = ifelse(grepl("F", sex), 1, 2)) %>%
+    mutate(case = ifelse(grepl("Case", case), 1, 2)) %>%
+    mutate(Sample2 = Sample_bkup) %>%
+    rename(Sample = Sample_bkup) %>%
+    select(Sample, Sample2, Cluster, age, sex, case) 
+
+covaraite_data %>%
+    write_tsv("covariates/cluster_multi_column_covar.fam", col_names=F)
+
+# samples to exclude
+Plink_fam %>% 
+    filter(V1 %in% covaraite_data$Sample) %>% 
+    write_tsv("covariates/samples_to_include.tsv", col_names=F)
+```
+
+# Generate recoded data for fastLMM input
+
+```{bash,eval=F}
+plink --bfile hw_maf --recode --make-bed --keep covariates/samples_to_include.tsv --out covariates/fastLMM
+plink --file covariates/fastLMM --indep-pairwise 50 5 0.5 --out covariates/fastLMM_ld
+plink --bfile covariates/fastLMM --recode --make-bed --exclude covariates/fastLMM_ld.prune.out --out covariates/fastLMM_ld
+cat covariates/fastLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > covariates/fastLMM_clean.fam
+
+cd covariates
+
+python3 /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/fastlmm_hg.py 
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_hg.R
+
+rm -f cleaned* fast* cluster* plink*
+```
+
+```{python,eval=F}
+# Import tools
+import numpy as np # type: ignore
+from fastlmm.association import single_snp # type: ignore
+from fastlmm.association import single_snp_linreg # type: ignore
+from fastlmm.util import example_file # type: ignore
+import pandas as pd # type: ignore
+import os
+
+# Define data paths for fast LMM function arguments
+bed_path = 'fastLMM.bed'
+pheno_path = 'fastLMM_clean.fam'
+covar_fam = 'cluster_multi_column_covar.fam'
+ld_bed = 'fastLMM_ld.bed'
+
+################################################################################################################
+
+gwas_results =  single_snp(bed_path, pheno_path, K0=bed_path, covar=covar_fam, count_A1=True).sort_values('PValue')
+gwas_results.to_csv('testing_K0_covar.tsv', sep = '\t')
+
+gwas_results =  single_snp(bed_path, pheno_path, K0=ld_bed, covar=covar_fam, count_A1=True).sort_values('PValue')
+gwas_results.to_csv('testing_K0_ld_covar.tsv', sep = '\t')
+
+```
+
+
+# Get gene annotations from annotated VCF
+
+```{bash,eval=F}
+awk '{print $4}' sig_snps_testing_K0_ld_covar.txt | sed -e 's/"//g' > grep_patterns.txt
+bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sig_snps_testing_K0_ld_covar_annotation.txt
+```
+
+
+
+
+
+
+
+
+
+
+
+# Summary data 
+
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/fastLMM/severity_updated_framework
+
+```{R,eval=F}
+#! /usr/bin/Rscript
+#!/usr/bin/env R 4.3.1
+
+# Packages
+library(tidyverse)
+library(data.table)
+
+
+# Top 10 SNPs from each model
+
+# single_snp - calculates distance matrix K0
+gwasResults_path_list <- list.files(pattern="^testing_K0", recursive = TRUE) 
+
+top_10_fast <- data.frame(matrix(ncol = 13, nrow = 0))
+names <- c("row", "sid_index", "SNP", "Chr", "GenDist", "ChrPos", "PValue", "SnpWeight", "SnpWeightSE", "EffectSize", "Mixing", "Nullh2", "Model")
+colnames(top_10_fast) <- names
+
+
+for (i in gwasResults_path_list){
+    top_10_fast <- top_10_fast %>%
+        rbind(
+        read_tsv(paste0(i), n_max = 10) %>% 
+            add_column(Model = str_remove(paste0(i), ".tsv")) 
+        )
+}
+
+# single_snp_linreg
+gwasResults_path_list <- list.files(pattern="testing.tsv|testing_cluster.tsv", , recursive = TRUE) 
+
+top_10_linreg <- data.frame(matrix(ncol = 13, nrow = 0))
+names <- c("sid_index", "SNP", "Chr", "GenDist", "ChrPos", "PValue", "Model")
+colnames(top_10_linreg) <- names
+
+
+for (i in gwasResults_path_list){
+    top_10_linreg <- top_10_linreg %>%
+        rbind(
+        read_tsv(paste0(i), n_max = 10) %>% 
+            add_column(Model = str_remove(paste0(i), ".tsv"))
+        )
+}
+
+# Bind outputs and export
+top_10_linreg %>%
+    select(sid_index, SNP, Chr, GenDist, ChrPos, PValue, Model) %>%
+    rbind(
+        top_10_fast %>%
+            select(sid_index, SNP, Chr, GenDist, ChrPos, PValue, Model)
+    ) %>%
+    write_tsv("top_10_snps_of_each_model.tsv")
+
+
+lambda_path_list <- list.files( pattern = "^lambda", recursive = TRUE)
+all_lambdas <- data.frame(matrix(ncol = 2, nrow = 0))
+names <- c("model", "lambda")
+colnames(all_lambdas) <- names
+
+for (i in lambda_path_list){
+    all_lambdas <- all_lambdas %>%
+        rbind(
+            read.table(i, sep = "\t") %>% 
+                rename(model = V1, lambda = V2) %>% 
+                mutate(model = str_remove(paste0(i), ".txt"))
+        )
+}
+
+all_lambdas %>%
+    write_tsv("all_lambdas.tsv")
+```
+
+
+
+
+
+
+
+####################################################################################################################################################################################################################################
+
+# Parasitemia as binary
+
+# Applying the framework above to parasitemia in a binary way
+# Bringing in LD and comparing different SNP combinations
+
+# Geno 5 and sample 5
+
+## Set up PLINK inputs
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/
+
+plink --bfile Pk --recode --set-hh-missing --out fastLMM/para_binary_updated_framework/geno_5/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_5/cleaned --geno 0.20 --make-bed --out fastLMM/para_binary_updated_framework/geno_5/cleaned
+plink --bfile fastLMM/para_binary_updated_framework/geno_5/cleaned --recode --out fastLMM/para_binary_updated_framework/geno_5/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_5/cleaned --mind 0.05 --make-bed --out fastLMM/para_binary_updated_framework/geno_5/cleaned
+plink --bfile fastLMM/para_binary_updated_framework/geno_5/cleaned --recode --out fastLMM/para_binary_updated_framework/geno_5/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_5/cleaned --geno 0.05 --make-bed --out fastLMM/para_binary_updated_framework/geno_5/cleaned
+
+plink --file fastLMM/para_binary_updated_framework/geno_5/cleaned --maf 0.05 --make-bed --out fastLMM/para_binary_updated_framework/geno_5/MAF_5/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_5/cleaned --maf 0.1 --make-bed --out fastLMM/para_binary_updated_framework/geno_5/MAF_10/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_5/cleaned --maf 0.2 --make-bed --out fastLMM/para_binary_updated_framework/geno_5/MAF_20/cleaned
+
+plink --bfile fastLMM/para_binary_updated_framework/geno_5/MAF_5/cleaned --pca --out fastLMM/para_binary_updated_framework/geno_5/MAF_5/cleaned
+plink --bfile fastLMM/para_binary_updated_framework/geno_5/MAF_10/cleaned --pca --out fastLMM/para_binary_updated_framework/geno_5/MAF_10/cleaned
+plink --bfile fastLMM/para_binary_updated_framework/geno_5/MAF_20/cleaned --pca --out fastLMM/para_binary_updated_framework/geno_5/MAF_20/cleaned
+```
+
+## Repeat below in appropriate directories
+
+cd fastLMM/para_binary_updated_framework/geno_5/MAF_5
+cd fastLMM/para_binary_updated_framework/geno_5/MAF_10
+cd fastLMM/para_binary_updated_framework/geno_5/MAF_20
+
+## Metadata
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+library(janitor)
+library(data.table)
+library(ggExtra)
+
+# Metadata
+metadata <- read_csv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/full_dataset_011223.csv") %>%
+    rename(Sample = studycode) %>% 
+    add_column(Cluster = NA) %>% 
+    mutate(sevemal = ifelse(grepl("Um", sevemal), "Um", 
+        ifelse(sevemal == "1", "Sm",
+        ifelse(sevemal == "0", "Um", .$sevemal)))) %>%
+    mutate(Sample = str_to_upper(Sample)) %>% 
+    unique()
+
+original_metadata <- readxl::read_xlsx("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/PK_Sabah_Sample_naming_indexes.xlsx") %>%
+    select(1:3) %>%
+    mutate(subjectid = ifelse(str_length(subjectid) == 1, paste0("00", subjectid), # if subjectid length = 1 paste 00
+        ifelse(str_length(subjectid) == 2, paste0("0", subjectid), # if not, then if subjectid length = 2 paste 0
+        .$subjectid))) %>%
+    unite(Sample, c("group", "subjectid"), sep ="") %>% 
+    rename(Sample2 = sampleid)
+
+metadata <- metadata %>%
+    left_join(original_metadata) %>%
+    mutate(Sample2 = ifelse(is.na(Sample2), Sample, Sample2)) %>%
+    select(-Sample) %>%
+    rename(Sample = Sample2) %>%
+    relocate(Sample)
+    
+    
+archived_data <- read_csv("/g/data/pq84/malaria/Pk_Malaysian_Population_Genetics/data/metadata/Pk_clusters_metadata.csv") %>%
+        select(1, 3, 5) %>% 
+        rename(district = area) %>%
+        mutate(Cluster = str_remove(Group, "-Pk")) %>% 
+        select(-Group) %>% 
+        rbind(read_csv("/g/data/pq84/malaria/Pk_Malaysian_Population_Genetics/data/metadata/Pk_clusters_peninsular_metadata.csv") %>%
+        select(2, 8) %>%
+        rename(Sample = ENA_accession_no_ES) %>%
+        rename(district = Location) %>%
+        add_column(Cluster = "Peninsular")
+        ) %>%
+        add_column(enroldate=NA, age = NA, sex=NA, ethnicity=NA, village=NA, occupation=NA, Hb=NA, platelets=NA,
+        parasitemia=NA, fever=NA, respiratory_rate=NA, oxygen_saturation=NA, systolic_BP=NA, diastolic_BP=NA, G6PD=NA,
+        pregnant=NA, creatinine=NA, study=NA, bicarbonate=NA, PCR=NA, sevemal=NA, bilirubin=NA, glucose=NA, bleeding_severity=NA)
+
+
+metadata <- metadata %>%
+    rbind(archived_data)
+
+Plink_fam <- read.table("cleaned.fam", sep =" ") %>% 
+    mutate(Sample = str_remove(V1, "_DK.*")) %>% 
+    mutate(Sample = ifelse(!grepl("PK_SB_DNA", Sample), str_replace(Sample, "_", "-"), Sample)) %>% 
+    left_join(metadata) %>% 
+    select(-Sample) %>%
+    select(1:5, parasitemia) %>%
+    mutate(parasitemia = ifelse(parasitemia <= 20000, 1, 2))
+
+# Duplicate samples 
+dups <- Plink_fam %>% # get original dup name to remove during recoding step
+    group_by(V1) %>%
+    summarise(n = n()) %>%
+    filter(n >= 2) 
+
+Plink_fam <- Plink_fam %>% # give dups different names - otherwise PLINK freaks out
+    filter(V1 != dups$V1) %>% 
+    rbind(
+        Plink_fam %>% 
+            filter(V1 %in% dups$V1) %>%
+            group_by(V1) %>%
+            add_column(temp = 1:nrow(.)) %>%
+            ungroup() %>%
+            mutate(V1 = ifelse(temp > 1, paste0(V1, "_2"), V1)) %>%
+            mutate(V2 = ifelse(temp > 1, paste0(V2, "_2"), V2)) %>%
+            select(-temp)
+    )
+
+write.table(Plink_fam, "cleaned.fam", quote = FALSE, sep = " ", col.names = FALSE, row.names = FALSE)
+
+# PC covariates
+pca <- read_table("cleaned.eigenvec", col_names=F) %>%
+    select(-1) %>%
+    rename("sampleid" = "X2") %>%
+    rename_at(vars(starts_with("X")), ~str_replace(., "X.*", paste0("PC", seq_along(.))))
+
+eigenval <- scan("cleaned.eigenval")
+
+pve <- data.frame(PC = 1:20, pve = eigenval/sum(eigenval)*100)
+
+# Cluster covariates - based on PCs
+pca_plot <- ggplot(pca, aes(PC1, PC2)) + 
+    geom_point(size = 3) +
+    coord_equal() + 
+    theme_light() + 
+    xlab(paste0("PC1 (", signif(pve$pve[1], 3), "%)")) + 
+    ylab(paste0("PC2 (", signif(pve$pve[2], 3), "%)"))
+
+ggsave("pca_cluster.png", dpi = 300, pca_plot)
+
+pca <- pca %>% # YOU HAVE TO CHECK THESE FOR EACH DATASET/MAF
+    mutate(Cluster1 = ifelse(PC1 < 0.03 & PC2 > -0.1 , "1", "0")) %>%
+    mutate(Cluster2 = ifelse(PC1 > 0.03, "1", "0")) %>%
+    mutate(Cluster3 = ifelse(PC2 < -0.1, "1", "0"))
+
+pca %>% 
+    mutate(sampleid2 = sampleid) %>% 
+    select(sampleid, sampleid2, Cluster1, Cluster2, Cluster3) %>% 
+    write_tsv("cluster_multi_column_covar.fam", col_names = F)
+
+
+# Prep file to exlcude samples
+Plink_fam %>% 
+    filter(is.na(parasitemia) | grepl(dups$V1, V1) | V1 == "PK_SB_DNA_094_DKDL210002223-1a_HWHGKDSXY_L4") %>% # samples that cluster alone in PCA
+    unique() %>%
+    write_tsv("samples_to_exclude.tsv", col_names=F)
+
+# Prep file to exlcude samples - outliers removed
+#Plink_fam %>% 
+    #filter(is.na(parasitemia) | parasitemia > 300000 | V1 %in% dups$V1) %>% 
+    #unique() %>%
+    #write_tsv("outliers_removed/samples_to_exclude.tsv", col_names=F)
+```
+
+Numbers: 115 are < 20K & 300 >20K
+
+## Still need to replicate in individual directories - each MAF
+## Recode for fastLMM 
+
+```{bash,eval=F}
+plink --bfile cleaned --recode --make-bed --remove samples_to_exclude.tsv --out fastLMM
+plink --file fastLMM --indep 150 5 2
+plink --bfile fastLMM --recode --make-bed --exclude plink.prune.out --out fastLMM_distance
+
+cat fastLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_clean.fam
+
+python3 /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/scripts/05_Analyses/GWAS/finding_optimal_model/fastLMM_updated_framework.py 
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/scripts/05_Analyses/GWAS/finding_optimal_model/gwas_plots_updated_framework.R
+
+rm -f cleaned* fast* cluster* plink*
+```
+
+
+######################################################################
+
+# Geno & sample 20
+
+## Set up PLINK inputs
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/
+
+plink --bfile Pk --recode --set-hh-missing --out fastLMM/para_binary_updated_framework/geno_20/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_20/cleaned --geno 0.20 --make-bed --out fastLMM/para_binary_updated_framework/geno_20/cleaned
+plink --bfile fastLMM/para_binary_updated_framework/geno_20/cleaned --recode --out fastLMM/para_binary_updated_framework/geno_20/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_20/cleaned --mind 0.20 --make-bed --out fastLMM/para_binary_updated_framework/geno_20/cleaned
+plink --bfile fastLMM/para_binary_updated_framework/geno_20/cleaned --recode --out fastLMM/para_binary_updated_framework/geno_20/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_20/cleaned --geno 0.20 --make-bed --out fastLMM/para_binary_updated_framework/geno_20/cleaned
+
+plink --file fastLMM/para_binary_updated_framework/geno_20/cleaned --maf 0.05 --make-bed --out fastLMM/para_binary_updated_framework/geno_20/MAF_5/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_20/cleaned --maf 0.1 --make-bed --out fastLMM/para_binary_updated_framework/geno_20/MAF_10/cleaned
+plink --file fastLMM/para_binary_updated_framework/geno_20/cleaned --maf 0.2 --make-bed --out fastLMM/para_binary_updated_framework/geno_20/MAF_20/cleaned
+
+plink --bfile fastLMM/para_binary_updated_framework/geno_20/MAF_5/cleaned --pca --out fastLMM/para_binary_updated_framework/geno_20/MAF_5/cleaned
+plink --bfile fastLMM/para_binary_updated_framework/geno_20/MAF_10/cleaned --pca --out fastLMM/para_binary_updated_framework/geno_20/MAF_10/cleaned
+plink --bfile fastLMM/para_binary_updated_framework/geno_20/MAF_20/cleaned --pca --out fastLMM/para_binary_updated_framework/geno_20/MAF_20/cleaned
+```
+
+## Repeat below in appropriate directories
+
+cd fastLMM/para_binary_updated_framework/geno_20/MAF_5
+cd fastLMM/para_binary_updated_framework/geno_20/MAF_10
+cd fastLMM/para_binary_updated_framework/geno_20/MAF_20
+
+## Metadata
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+library(janitor)
+library(data.table)
+library(ggExtra)
+
+# Metadata
+metadata <- read_csv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/full_dataset_011223.csv") %>%
+    rename(Sample = studycode) %>% 
+    add_column(Cluster = NA) %>% 
+    mutate(sevemal = ifelse(grepl("Um", sevemal), "Um", 
+        ifelse(sevemal == "1", "Sm",
+        ifelse(sevemal == "0", "Um", .$sevemal)))) %>%
+    mutate(Sample = str_to_upper(Sample)) %>% 
+    unique()
+
+original_metadata <- readxl::read_xlsx("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/PK_Sabah_Sample_naming_indexes.xlsx") %>%
+    select(1:3) %>%
+    mutate(subjectid = ifelse(str_length(subjectid) == 1, paste0("00", subjectid), # if subjectid length = 1 paste 00
+        ifelse(str_length(subjectid) == 2, paste0("0", subjectid), # if not, then if subjectid length = 2 paste 0
+        .$subjectid))) %>%
+    unite(Sample, c("group", "subjectid"), sep ="") %>% 
+    rename(Sample2 = sampleid)
+
+metadata <- metadata %>%
+    left_join(original_metadata) %>%
+    mutate(Sample2 = ifelse(is.na(Sample2), Sample, Sample2)) %>%
+    select(-Sample) %>%
+    rename(Sample = Sample2) %>%
+    relocate(Sample)
+    
+    
+archived_data <- read_csv("/g/data/pq84/malaria/Pk_Malaysian_Population_Genetics/data/metadata/Pk_clusters_metadata.csv") %>%
+        select(1, 3, 5) %>% 
+        rename(district = area) %>%
+        mutate(Cluster = str_remove(Group, "-Pk")) %>% 
+        select(-Group) %>% 
+        rbind(read_csv("/g/data/pq84/malaria/Pk_Malaysian_Population_Genetics/data/metadata/Pk_clusters_peninsular_metadata.csv") %>%
+        select(2, 8) %>%
+        rename(Sample = ENA_accession_no_ES) %>%
+        rename(district = Location) %>%
+        add_column(Cluster = "Peninsular")
+        ) %>%
+        add_column(enroldate=NA, age = NA, sex=NA, ethnicity=NA, village=NA, occupation=NA, Hb=NA, platelets=NA,
+        parasitemia=NA, fever=NA, respiratory_rate=NA, oxygen_saturation=NA, systolic_BP=NA, diastolic_BP=NA, G6PD=NA,
+        pregnant=NA, creatinine=NA, study=NA, bicarbonate=NA, PCR=NA, sevemal=NA, bilirubin=NA, glucose=NA, bleeding_severity=NA)
+
+
+metadata <- metadata %>%
+    rbind(archived_data)
+
+Plink_fam <- read.table("cleaned.fam", sep =" ") %>% 
+    mutate(Sample = str_remove(V1, "_DK.*")) %>% 
+    mutate(Sample = ifelse(!grepl("PK_SB_DNA", Sample), str_replace(Sample, "_", "-"), Sample)) %>% 
+    left_join(metadata) %>% 
+    select(-Sample) %>%
+    select(1:5, parasitemia) %>%
+    mutate(parasitemia = ifelse(parasitemia <= 20000, 1, 2))
+
+# Duplicate samples 
+dups <- Plink_fam %>% # get original dup name to remove during recoding step
+    group_by(V1) %>%
+    summarise(n = n()) %>%
+    filter(n >= 2) 
+
+Plink_fam <- Plink_fam %>% # give dups different names - otherwise PLINK freaks out
+    filter(V1 != dups$V1) %>% 
+    rbind(
+        Plink_fam %>% 
+            filter(V1 %in% dups$V1) %>%
+            group_by(V1) %>%
+            add_column(temp = 1:nrow(.)) %>%
+            ungroup() %>%
+            mutate(V1 = ifelse(temp > 1, paste0(V1, "_2"), V1)) %>%
+            mutate(V2 = ifelse(temp > 1, paste0(V2, "_2"), V2)) %>%
+            select(-temp)
+    )
+
+write.table(Plink_fam, "cleaned.fam", quote = FALSE, sep = " ", col.names = FALSE, row.names = FALSE)
+
+# PC covariates
+pca <- read_table("cleaned.eigenvec", col_names=F) %>%
+    select(-1) %>%
+    rename("sampleid" = "X2") %>%
+    rename_at(vars(starts_with("X")), ~str_replace(., "X.*", paste0("PC", seq_along(.))))
+
+eigenval <- scan("cleaned.eigenval")
+
+pve <- data.frame(PC = 1:20, pve = eigenval/sum(eigenval)*100)
+
+# Cluster covariates - based on PCs
+pca_plot <- ggplot(pca, aes(PC1, PC2)) + 
+    geom_point(size = 3) +
+    coord_equal() + 
+    theme_light() + 
+    xlab(paste0("PC1 (", signif(pve$pve[1], 3), "%)")) + 
+    ylab(paste0("PC2 (", signif(pve$pve[2], 3), "%)"))
+
+ggsave("pca_cluster.png", dpi = 300, pca_plot)
+
+pca <- pca %>% # YOU HAVE TO CHECK THESE FOR EACH DATASET/MAF
+    mutate(Cluster1 = ifelse(PC1 < 0.03 & PC2 > -0.1 , "1", "0")) %>%
+    mutate(Cluster2 = ifelse(PC1 > 0.03, "1", "0")) %>%
+    mutate(Cluster3 = ifelse(PC2 < -0.1, "1", "0"))
+
+pca %>% 
+    mutate(sampleid2 = sampleid) %>% 
+    select(sampleid, sampleid2, Cluster1, Cluster2, Cluster3) %>% 
+    write_tsv("cluster_multi_column_covar.fam", col_names = F)
+
+
+# Prep file to exlcude samples
+Plink_fam %>% 
+    filter(is.na(parasitemia) | grepl(dups$V1, V1) | V1 == "PK_SB_DNA_094_DKDL210002223-1a_HWHGKDSXY_L4") %>% # samples that cluster alone in PCA
+    unique() %>%
+    write_tsv("samples_to_exclude.tsv", col_names=F)
+
+# Prep file to exlcude samples - outliers removed
+#Plink_fam %>% 
+    #filter(is.na(parasitemia) | parasitemia > 300000 | V1 %in% dups$V1) %>% 
+    #unique() %>%
+    #write_tsv("outliers_removed/samples_to_exclude.tsv", col_names=F)
+```
+
+## Still need to replicate in individual directories - each MAF
+## Recode for fastLMM 
+
+```{bash,eval=F}
+plink --bfile cleaned --recode --make-bed --remove samples_to_exclude.tsv --out fastLMM
+plink --file fastLMM --indep 50 5 2
+plink --bfile fastLMM --recode --make-bed --exclude plink.prune.out --out fastLMM_distance
+
+cat fastLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_clean.fam
+
+python3 /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/scripts/05_Analyses/GWAS/finding_optimal_model/fastLMM_updated_framework.py 
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/scripts/05_Analyses/GWAS/finding_optimal_model/gwas_plots_updated_framework.R
+
+rm -f cleaned* fast* cluster* plink*
+```
+
+
+##################################################################
+
+
+# Summary data 
+
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/fastLMM/para_binary_updated_framework
+
+```{R,eval=F}
+#! /usr/bin/Rscript
+#!/usr/bin/env R 4.3.1
+
+# Packages
+library(tidyverse)
+library(data.table)
+
+
+# Top 10 SNPs from each model
+
+# single_snp - calculates distance matrix K0
+gwasResults_path_list <- list.files(pattern="^testing_K0", recursive = TRUE) 
+
+top_10_fast <- data.frame(matrix(ncol = 13, nrow = 0))
+names <- c("row", "sid_index", "SNP", "Chr", "GenDist", "ChrPos", "PValue", "SnpWeight", "SnpWeightSE", "EffectSize", "Mixing", "Nullh2", "Model")
+colnames(top_10_fast) <- names
+
+
+for (i in gwasResults_path_list){
+    top_10_fast <- top_10_fast %>%
+        rbind(
+        read_tsv(paste0(i), n_max = 10) %>% 
+            add_column(Model = str_remove(paste0(i), ".tsv")) 
+        )
+}
+
+# single_snp_linreg
+gwasResults_path_list <- list.files(pattern="testing.tsv|testing_cluster.tsv", , recursive = TRUE) 
+
+top_10_linreg <- data.frame(matrix(ncol = 13, nrow = 0))
+names <- c("sid_index", "SNP", "Chr", "GenDist", "ChrPos", "PValue", "Model")
+colnames(top_10_linreg) <- names
+
+
+for (i in gwasResults_path_list){
+    top_10_linreg <- top_10_linreg %>%
+        rbind(
+        read_tsv(paste0(i), n_max = 10) %>% 
+            add_column(Model = str_remove(paste0(i), ".tsv"))
+        )
+}
+
+# Bind outputs and export
+top_10_linreg %>%
+    select(sid_index, SNP, Chr, GenDist, ChrPos, PValue, Model) %>%
+    rbind(
+        top_10_fast %>%
+            select(sid_index, SNP, Chr, GenDist, ChrPos, PValue, Model)
+    ) %>%
+    write_tsv("top_10_snps_of_each_model.tsv")
+
+
+lambda_path_list <- list.files( pattern = "^lambda", recursive = TRUE)
+all_lambdas <- data.frame(matrix(ncol = 2, nrow = 0))
+names <- c("model", "lambda")
+colnames(all_lambdas) <- names
+
+for (i in lambda_path_list){
+    all_lambdas <- all_lambdas %>%
+        rbind(
+            read.table(i, sep = "\t") %>% 
+                rename(model = V1, lambda = V2) %>% 
+                mutate(model = str_remove(paste0(i), ".txt"))
+        )
+}
+
+all_lambdas %>%
+    write_tsv("all_lambdas.tsv")
+```
+
+#####################################################################################################################################
+
+
+# Annotate variants 
+Non-synomynous?
+
+```{bash,eval=F}
+export PATH=$PATH:/g/data/pq84/bin/ensembl-vep
+
+GFF="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/ref_genomes/PKA1H1/gff/strain_A1_H.1.Icor.gff3.gz"
+FASTA="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/ref_genomes/PKA1H1/fasta/strain_A1_H.1.Icor.fasta"
+
+vep -i Consensus_SNPs_subset_no_MOI.vcf.gz --gff $GFF --fasta $FASTA -o snp_annotation.txt --force_overwrite --everything
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#####################################################################################################################################
+
+# Parasitemia as binary variable 
+
+## fastLMM using 15K binary variable 
+
+### Set up PLINK inputs for fastLMM
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/
+
+plink --bfile Pk --recode --set-hh-missing --out cleaned
+plink --file cleaned --geno 0.25 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --file cleaned --mind 0.25 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+
+mkdir fastLMM/15K_binary/
+mkdir fastLMM/15K_binary/MAF_5/
+mkdir fastLMM/15K_binary/MAF_1/
+
+plink --file cleaned --maf 0.05 --make-bed --out  fastLMM/15K_binary/MAF_5/cleaned
+plink --file cleaned --maf 0.01 --make-bed --out fastLMM/15K_binary/MAF_1/cleaned
+
+plink --bfile fastLMM/15K_binary/MAF_5/cleaned --pca --out fastLMM/15K_binary/MAF_5/cleaned
+plink --bfile fastLMM/15K_binary/MAF_1/cleaned --pca --out fastLMM/15K_binary/MAF_1/cleaned
+```
+
+
+### Repeat below in appropriate directories
+
+fastLMM/15K_binary/MAF_5/
+fastLMM/15K_binary/MAF_1/
+
+### Add metadata to cleaned PLINK fam and generate list of samples to exlcude (no metadata)
+
+/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/scripts/05_Analyses/GWAS/finding_optimal_model/fam_file_setup.R 
+
+### Recode for fastLMM 
+
+```{bash,eval=F}
+plink --bfile cleaned --recode --make-bed --remove samples_to_exclude.tsv --out fastLMM
+cat fastLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_clean.fam
+```
+
+# Run fastLMM in python
+
+/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/scripts/05_Analyses/GWAS/finding_optimal_model/fastLMM.py 
+
+# Generate plots in R
+
+/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/scripts/05_Analyses/GWAS/finding_optimal_model/gwas_plots.R
+
+
+## fastLMM using 20K binary variable 
+Repeat above with 20K
+
+### Set up PLINK inputs for fastLMM
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/
+
+plink --bfile Pk --recode --set-hh-missing --out cleaned
+plink --file cleaned --geno 0.25 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --file cleaned --mind 0.25 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+
+mkdir fastLMM/20K_binary/
+mkdir fastLMM/20K_binary/MAF_5/
+mkdir fastLMM/20K_binary/MAF_1/
+
+plink --file cleaned --maf 0.05 --make-bed --out  fastLMM/20K_binary/MAF_5/cleaned
+plink --file cleaned --maf 0.01 --make-bed --out fastLMM/20K_binary/MAF_1/cleaned
+
+plink --bfile fastLMM/20K_binary/MAF_5/cleaned --pca --out fastLMM/20K_binary/MAF_5/cleaned
+plink --bfile fastLMM/20K_binary/MAF_1/cleaned --pca --out fastLMM/20K_binary/MAF_1/cleaned
+```
+
+#####################################################################################################################################
+
+# fastLMM using 15K binary variable 
+
+## Set up PLINK inputs for fastLMM
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/
+plink --bfile Pk --recode --set-hh-missing --out cleaned
+plink --file cleaned --geno 0.20 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --file cleaned --mind 0.5 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+
+mkdir fastLMM/15K_binary/geno_20_sample_5/
+mkdir fastLMM/15K_binary/geno_20_sample_5/MAF_5/
+mkdir fastLMM/15K_binary/geno_20_sample_5/MAF_1/
+
+plink --file cleaned --maf 0.05 --make-bed --out  fastLMM/15K_binary/geno_20_sample_5/MAF_5/cleaned
+plink --file cleaned --maf 0.01 --make-bed --out fastLMM/15K_binary/geno_20_sample_5/MAF_1/cleaned
+
+plink --bfile fastLMM/15K_binary/geno_20_sample_5/MAF_5/cleaned --pca --out fastLMM/15K_binary/geno_20_sample_5/MAF_5/cleaned
+plink --bfile fastLMM/15K_binary/geno_20_sample_5/MAF_1/cleaned --pca --out fastLMM/15K_binary/geno_20_sample_5/MAF_1/cleaned
+```
+
+## Repeat above in appropriate directories
+fastLMM/15K_binary/geno_20_sample_5/MAF_5/
+fastLMM/15K_binary/geno_20_sample_5/MAF_1/
+
+
+#####################################################################################################################################
+
+# Summary of outputs
+
+## Lambdas 
+
+### fast LMM
+```{R,eval=F}
+library(tidyverse)
+
+list.files(path = "MAF_1", pattern = "lambda", full.names = TRUE) %>%
+    map_dfr(
+        ~read.table(.),
+        .id = "file"
+    ) %>%
+    left_join(
+        list.files(path = "MAF_1", pattern = "lambda", full.names = TRUE) %>%
+            as.data.frame() %>%
+            rownames_to_column(var = "file") %>%
+            rename(file_name = '.')
+    ) %>%
+    rename(lambda = V2) %>%
+    select(file_name, lambda) %>%
+    separate(file_name, into = c("maf", "model"), sep = "/") %>%
+    mutate(model = str_remove(model, "lambda_gwas_results_")) %>%
+    mutate(model = str_remove(model, ".txt")) %>%
+    rbind(
+        list.files(path = "MAF_5", pattern = "lambda", full.names = TRUE) %>%
+            map_dfr(
+                ~read.table(.),
+                .id = "file"
+            ) %>%
+            left_join(
+                list.files(path = "MAF_5", pattern = "lambda", full.names = TRUE) %>%
+                    as.data.frame() %>%
+                    rownames_to_column(var = "file") %>%
+                    rename(file_name = '.')
+            ) %>%
+            rename(lambda = V2) %>%
+            select(file_name, lambda) %>%
+            separate(file_name, into = c("maf", "model"), sep = "/") %>%
+            mutate(model = str_remove(model, "lambda_gwas_results_")) %>%
+            mutate(model = str_remove(model, ".txt"))
+    ) %>%
+    arrange(lambda) %>%
+    write_tsv("lambdas_all_fast_models.tsv")
+```
+
+
+### warped LMM
+```{R,eval=F}
+library(tidyverse)
+
+list.files(path = "MAF_1", pattern = "lambda", full.names = TRUE, recursive = TRUE) %>%
+    map_dfr(
+        ~read.table(.),
+        .id = "file"
+    ) %>%
+    left_join(
+        list.files(path = "MAF_1", pattern = "lambda", full.names = TRUE, recursive = TRUE)  %>%
+            as.data.frame() %>%
+            rownames_to_column(var = "file") %>%
+            rename(file_name = '.')
+    ) %>%
+    rename(lambda = V2) %>%
+    select(file_name, lambda) %>%
+    separate(file_name, into = c("maf", "model"), sep = "/") %>%
+    mutate(model = str_remove(model, "lambda_gwas_results_")) %>%
+    mutate(model = str_remove(model, ".txt")) %>%
+    rbind(
+        list.files(path = "MAF_5", pattern = "lambda", full.names = TRUE, recursive = TRUE) %>%
+            map_dfr(
+                ~read.table(.),
+                .id = "file"
+            ) %>%
+            left_join(
+                list.files(path = "MAF_5", pattern = "lambda", full.names = TRUE, recursive = TRUE) %>%
+                    as.data.frame() %>%
+                    rownames_to_column(var = "file") %>%
+                    rename(file_name = '.')
+            ) %>%
+            rename(lambda = V2) %>%
+            select(file_name, lambda) %>%
+            separate(file_name, into = c("maf", "model"), sep = "/") %>%
+            mutate(model = str_remove(model, "lambda_gwas_results_")) %>%
+            mutate(model = str_remove(model, ".txt"))
+    ) %>%
+    arrange(lambda) %>%
+    write_tsv("lambdas_all_warped_models.tsv")
+```
+
+
+### Bringing all lambdas and top SNPs together
+/g/data/pq84/malaria/warpedLMM/warpedLMM/data/geno_20
+/g/data/pq84/malaria/warpedLMM/warpedLMM/data
+
+/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/fastLMM
+```{R,eval=F}
+library(tidyverse)
+
+# lambdas
+lambdas <- read_tsv("lambdas_all_fast_models.tsv") %>% 
+    add_column(variable = "severity") %>% 
+    rbind(
+        read_tsv("15K_binary/lambdas_all_fast_models.tsv") %>%
+            add_column(variable = "15K")
+    ) %>%
+    rbind(
+        read_tsv("/g/data/pq84/malaria/warpedLMM/warpedLMM/data/lambdas_all_warped_models.tsv") %>%
+            add_column(variable = "para_geno_25_sample_25")
+    ) %>% 
+    rbind(
+        read_tsv("/g/data/pq84/malaria/warpedLMM/warpedLMM/data/geno_20/lambdas_all_warped_models.tsv") %>%
+            add_column(variable = "para_geno_20_sample_5")
+    ) %>%
+    rbind(
+        read_tsv("/g/data/pq84/malaria/warpedLMM/warpedLMM/data/sample_miss_5/lambdas_all_warped_models.tsv") %>%
+            add_column(variable = "para_geno_25_sample_5")
+    ) %>% 
+    arrange(lambda) 
+
+write_tsv(lambdas, "summary_outputs/lambdas_all_models_combined.tsv")
+
+lambdas %>% 
+    filter(lambda > 0.99 & lambda < 1.2) %>% 
+    write_tsv("summary_outputs/lambdas_results_around_1.tsv")
+
+# top 10 SNPs
+fast_top10 <- read_tsv("MAF_5/top_10_snps_of_each_model.tsv") %>%
+    add_column(maf = 0.5, variable = "severity") %>%
+    rbind(
+        read_tsv("MAF_1/top_10_snps_of_each_model.tsv") %>%
+            add_column(maf = 0.1, variable = "severity")
+    ) %>%
+    rbind(
+        read_tsv("15K_binary/MAF_5/top_10_snps_of_each_model.tsv") %>%
+            add_column(maf = 0.5, variable = "15K") 
+    ) %>%
+    rbind(
+        read_tsv("15K_binary/MAF_1/top_10_snps_of_each_model.tsv") %>%
+           add_column(maf = 0.1, variable = "15K")  
+    ) %>%
+    rbind(
+        read_tsv("15K_binary/geno_20_sample_5/MAF_1/top_10_snps_of_each_model.tsv") %>%
+           add_column(maf = 0.1, variable = "15K_geno20_sample5")   
+    ) %>%
+    rbind(
+        read_tsv("15K_binary/geno_20_sample_5/MAF_5/top_10_snps_of_each_model.tsv") %>%
+           add_column(maf = 0.5, variable = "15K_geno20_sample5")
+        )
+
+warped_top10 <- read_tsv("/g/data/pq84/malaria/warpedLMM/warpedLMM/data/top_10_snps_of_each_model_warped.tsv") %>%
+    add_column(variable = "para_geno_25_sample_25") %>% 
+    rbind(
+        read_tsv("/g/data/pq84/malaria/warpedLMM/warpedLMM/data/geno_20/top_10_snps_of_each_model_warped.tsv") %>%
+            add_column(variable = "para_geno_20_sample_5")
+    ) %>%
+    rbind(
+        read_tsv("/g/data/pq84/malaria/warpedLMM/warpedLMM/data/sample_miss_5/top_10_snps_of_each_model_warped.tsv") %>%
+            add_column(variable = "para_geno_25_sample_5")
+    ) %>%
+    separate(Model, c("maf", "Model"), sep = "/") %>%
+    mutate(maf = ifelse(maf == "MAF_1", 1, 5))
+    
+top_snps <- fast_top10 %>%
+    select(SNP, Chr, PValue, Model, variable, maf) %>%
+    rbind(
+        warped_top10 %>%
+            select(SNP, Chr, PValue, Model, variable, maf)
+        ) 
+
+top_snps %>% 
+    group_by(SNP) %>% 
+    summarise(n = n()) %>% 
+    arrange(desc(n)) %>%
+    write_tsv("summary_outputs/top_gwas_snps.tsv")
+
+top_snps %>% 
+    group_by(SNP) %>% 
+    summarise(n = n()) %>% 
+    filter(n > 5) %>% 
+    arrange(SNP) %>% 
+    write_tsv("summary_outputs/snps_in_more_than_5_models.tsv")
+```
+
+```{R,eval=F}
+comparison_models <- fast_top10 %>%
+            filter(maf == 0.1 & variable == "severity" & Model == "gwas_results_fast") %>%
+    rbind(
+        fast_top10 %>%
+            filter(maf == 0.1 & variable == "severity" & Model == "gwas_results_fast_pca1")
+    ) %>%
+    rbind(
+        fast_top10 %>%
+            filter(maf == 0.1 & variable == "severity" & Model == "gwas_results_fast_pca5")
+    ) %>%
+    rbind(
+        fast_top10 %>%
+            filter(maf == 0.1 & variable == "severity" & Model == "gwas_results_fast_cluster")
+    ) 
+```
+
+# loci plots for interesting p-value peaks 
+
+Tat D - Chr 2: 99824 - 102470
+Several SNPs ~700bp from position - so include an extra 1000bp
+
+```{R,eval=F}
+library(tidyverse)
+library(janitor)
+
+# Manhattan function
+my_manhattan <- function(gwasResults){
+    gwasResults %>%
+    mutate(Chr = as.factor(Chr),
+        SNP = as.factor(SNP)) %>%
+        ggplot(aes(x = ChrPos, y = -log10(PValue), colour = MAF)) +
+        geom_point() + 
+        geom_hline(yintercept = -log10(0.00005), linetype = 2) + # adjusting the threshold assuming strong LD (up to 500 bases)
+        theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+        scale_colour_viridis_c() 
+}
+
+# Subset
+loci_of_interest <- read_tsv("MAF_1/gwas_results_fast.tsv") %>% 
+    filter(Chr == 2 & ChrPos > 99824-50000 & ChrPos < 102470+50000) %>%
+    left_join(
+        read.table("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/outputs/05_Analyses/GWAS/Pk.frq") %>%  
+            row_to_names(1) %>%
+            select(SNP, MAF)
+    ) %>%
+    mutate(MAF = ifelse(PValue > 0.00005, 0, MAF)) %>%
+    mutate(MAF = as.numeric(MAF))
+
+
+# Plot Manhattan 
+man_ggplot <- my_manhattan(loci_of_interest)
+ggsave("MAF_1/loci_plot_tat_D.png", dpi = 300, man_ggplot)
+```

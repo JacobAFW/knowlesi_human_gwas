@@ -1,0 +1,197 @@
+---
+title: "HbE (rs33950507) genotype extraction for Matt G"
+author: "Jacob Westaway"
+date: "2026-04-22"
+output: html_document
+---
+
+# Context
+
+Matt requested a per-sample table of HbE (haemoglobin E) genotypes across the
+*P. knowlesi* Axiom cohort (n=2,177), with study code, binary HbE carrier
+status, and severity (Control / Um / Sm).
+
+HbE is HBB c.79G>A (p.Glu26Lys, mature / p.Glu27Lys, precursor), dbSNP
+**rs33950507**, GRCh38 chr11:5,226,943. The β-globin gene sits on the minus
+strand, so the coding G→A change reads as C→T on the forward strand.
+
+Primary references for malaria relevance:
+
+- Chotivanich et al., *Blood* 2002 — HbE as a balanced polymorphism protective
+  against high parasitaemia / severe *P. falciparum*.
+- Tyagi et al., *Mediterr J Hematol Infect Dis* 2018 — HbE and *P. vivax*
+  parasitaemia (effect weak / inconsistent).
+
+No published evidence for HbE in *P. knowlesi* — this cohort provides a first
+look.
+
+
+# 1. Locate rs33950507 in the Axiom_Pk_mal annotation
+
+The array annotation CSV lives under the Axiom lib data directory. Confirm
+the path before running:
+
+```{bash,eval=F}
+find /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria \
+	-iname "Axiom_Pk_mal*annot*.csv"
+```
+
+Set the path and query by rsID and by position (three columns carry rsIDs:
+`dbSNP RS ID`, `Extended RSID`, `cust_rsid`):
+
+```{bash,eval=F}
+ANNOT=/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv
+
+# Direct rsID match
+grep -iE 'rs33950507' "$ANNOT"
+
+# Nearby-position scan — picks up any probes at or adjacent to the HbE base.
+# NOTE: a 2 bp indel probe (AX-96086293, rs267607291) sits at chr11:5,226,775
+# and is NOT HbE. Don't confuse it with the SNP probe we want.
+awk -F',' '$0 ~ /"11"/ && ($0 ~ /5226773/ || $0 ~ /5226774/ || $0 ~ /5226775/) {print}' "$ANNOT"
+```
+
+Expected hit for HbE:
+
+- Probe ID: **`AX-96113243`**
+- Position: chr11:5,226,943 (GRCh38, + strand)
+- Alleles: **C (ref) / T (alt)** on + strand → **G/A** on HBB coding strand
+- Flank: `...CCAGGGCCT[C/T]ACCACCAACTT...`
+- Annotation: HBB missense, OMIM tags include `{Malaria, resistance to}`.
+
+
+# 2. Verify the probe in the post-QC PLINK .bim
+
+The cohort .bim uses probe IDs (`AX-...`), not rsIDs, so extract by probe ID.
+Use the `hg` fileset — pre-MAF filter — because HbE sits below the ≥ 5 % and
+even the ≥ 1 % MAF thresholds used downstream in the GWAS pipeline.
+
+```{bash,eval=F}
+# Is the probe in the .bim?
+awk '$2=="AX-96113243"' hg.bim
+
+# Allele frequency & HWE
+plink --bfile hg --snp AX-96113243 --freq --hardy --out hbe_check
+cat hbe_check.frq hbe_check.hwe
+```
+
+Expected in this cohort (2,177 samples):
+
+- MAF ≈ 0.67 %, 4,350 observed chromosomes (2,175 samples; 2 uncalled)
+- Genotype counts 0/29/2146 (HomAlt / Het / HomRef) → 29 heterozygous carriers,
+  0 homozygotes
+- HWE P = 1 (observed het 0.01333, expected 0.01324)
+
+Call rate 99.9 %, HWE clean — this is a well-behaved direct genotype. No need
+for imputation (and imputation at this MAF would be unreliable anyway —
+it's why the SNP is absent from the 1000G-imputed VCF).
+
+PLINK's `A1 = T` (the minor allele) is the HbE βᴱ allele once
+reverse-complemented. `--recode A` will therefore count HbE dosage in the
+`AX-96113243_T` column: 0 = AA non-carrier, 1 = AE carrier, 2 = EE
+(homozygote).
+
+
+# 3. Extract per-sample dosage
+
+```{bash,eval=F}
+plink --bfile hg --snp AX-96113243 --recode A --out hbe_dosage
+head -2 hbe_dosage.raw
+wc -l hbe_dosage.raw   # expect 2178 (header + 2177 samples)
+```
+
+The `FID` column in `hg.fam` holds the raw Axiom CEL filename
+(`<plate>_Pk_mal-96_<well>_<WES...>_<study_code>.CEL`); parse `study_code`
+from the final `_<code>.CEL` chunk in R below.
+
+
+# 4. Assemble Matt's table in R
+
+```{R,eval=F}
+library(tidyverse)
+
+# 4a. Dosage → per-sample table with parsed study code
+hbe <- read.table("hbe_dosage.raw", header = TRUE, check.names = FALSE) %>%
+	as_tibble() %>%
+	mutate(
+		study_code   = str_extract(FID, "[^_]+(?=\\.CEL$)"),
+		HbE_dosage   = `AX-96113243_T`,
+		HbE_binary   = case_when(HbE_dosage >= 1 ~ 1L,
+								 HbE_dosage == 0 ~ 0L,
+								 TRUE            ~ NA_integer_),
+		HbE_genotype = case_when(HbE_dosage == 0 ~ "AA",
+								 HbE_dosage == 1 ~ "AE",
+								 HbE_dosage == 2 ~ "EE",
+								 TRUE            ~ NA_character_)
+	) %>%
+	select(study_code, HbE_binary, HbE_genotype, HbE_dosage)
+
+# 4b. Metadata join for severity, parasitemia, age, sex
+meta <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv")
+
+matt_table <- hbe %>%
+	left_join(meta, by = c("study_code" = "Sample")) %>%
+	rename(severity = sevemal) %>%
+	mutate(severity = factor(severity, levels = c("Control", "Um", "Sm"))) %>%
+	select(study_code, HbE_binary, HbE_genotype, HbE_dosage,
+		   severity, parasitemia, age, sex)
+
+# 4c. Sanity checks
+stopifnot(nrow(matt_table) == 2177)                         # full cohort
+stopifnot(sum(is.na(matt_table$severity)) == 0)             # metadata complete
+stopifnot(sum(matt_table$HbE_binary, na.rm = TRUE) == 29)   # 29 carriers
+
+# 4d. Carrier rate by severity stratum
+summary_by_severity <- matt_table %>%
+	group_by(severity) %>%
+	summarise(
+		n          = n(),
+		n_called   = sum(!is.na(HbE_binary)),
+		n_carriers = sum(HbE_binary, na.rm = TRUE),
+		carrier_pct = round(100 * n_carriers / n_called, 2),
+		.groups = "drop"
+	)
+
+summary_by_severity
+
+# 4e. Quick 2x2 association (Control vs Case) — suggestive only (n=29 carriers)
+tab <- matt_table %>%
+	filter(!is.na(HbE_binary)) %>%
+	mutate(arm = ifelse(severity == "Control", "Control", "Case")) %>%
+	count(arm, HbE_binary) %>%
+	pivot_wider(names_from = HbE_binary, values_from = n, names_prefix = "HbE_") %>%
+	column_to_rownames("arm") %>%
+	as.matrix()
+
+tab
+fisher.test(tab)
+
+# 4f. Write outputs
+write_tsv(matt_table, "HbE_genotypes_for_MattG_2026-04-22.tsv")
+write_tsv(summary_by_severity, "HbE_summary_by_severity_2026-04-22.tsv")
+```
+
+
+# 5. Caveats to flag in any downstream use
+
+1. **Sample size.** 29 carriers / 0 homozygotes. Any association inference is
+   suggestive at best; severity stratification (Um vs Sm) is not interpretable.
+2. **Population stratification.** HbE frequency varies across Sabah ethnicities
+   (Dusun, Bajau, others). Apparent case/control differences could be driven
+   by ancestry rather than biology. If Matt wants to push further, adjust by
+   ADMIXTURE K=4 cluster (from `fastlmm_no_imputation.Rmd`) or by
+   self-reported ethnicity before drawing conclusions.
+3. **Single-probe call.** No replication by a second probe or Sanger. The
+   genotype is trustworthy (HWE clean, call rate 99.9 %) but a handful of
+   carriers could be re-confirmed if the association is taken forward.
+4. **No homozygotes.** Binary carrier encoding (AE vs AA) is the only
+   tractable model; EE-specific effects cannot be tested.
+
+
+# 6. Deliverables
+
+| File | Description |
+|---|---|
+| `HbE_genotypes_for_MattG_2026-04-22.tsv` | Full per-sample table: study_code, HbE_binary, HbE_genotype, HbE_dosage, severity, parasitemia, age, sex |
+| `HbE_summary_by_severity_2026-04-22.tsv` | Carrier counts and % by Control / Um / Sm |
+| `hbe_memo_for_mattG.md` | Short memo summarising method, result, caveats |

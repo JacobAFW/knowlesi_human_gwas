@@ -1,0 +1,7 @@
+# cs-QTL Scan A (host-anchored) — working directory
+#
+# Swap this path to switch local <-> Gadi. Convention: the directory
+# contains the inputs (anchor matrix, BED files, covariates) and a
+# `results/host_anchored/` subdirectory for the per-anchor outputs.
+
+csqtl_dir: "/g/data/pq84/malaria/cs_qtl/host_anchored/"

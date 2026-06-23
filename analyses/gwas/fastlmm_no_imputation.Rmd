@@ -1,0 +1,503 @@
+# Imputation and Population structure
+
+```{bash,eval=F}
+start_pbs_big_boy
+module load bcftools/1.12
+module load java/jdk-8.40 
+module load R/4.3.1 
+export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+
+source /g/data/pq84/python-3.9.2/bin/activate
+export PATH=$PATH:/g/data/pq84/bin/admixture_linux-1.3.0/
+
+FASTA="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/ref_genomes/human/GRCh38.p14/ncbi_dataset/data/GCF_000001405.40/"
+VCF="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export"
+REGIONS_TO_MASK=""
+
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses
+```
+
+# Process axiom array data
+
+# Fill tags with bcftools
+
+```{bash,eval=F}
+bcftools +fill-tags $VCF/reccommended.vcf -Oz -o analyses/reccomended_tags.vcf.gz -- -t AF,AC,AN,MAF,NS
+```
+
+# Normalise VCF & convert vcf > bcf > plink
+
+**Index reference if needed - /g/data/pq84/malaria/helpful_scripts/index_references.sh**
+
+**Exclude problematic SNPs**
+
+**Exclude control samples**
+
+```{bash,eval=F}
+bcftools view -v snps reccomended_tags.vcf.gz | \
+  sed 's/AD,Number=R/AD,Number=./' | \
+  bcftools norm -m-any | \
+  bcftools annotate -Ob -x ID -I +'%CHROM:%POS:%REF:%ALT:%ID' \
+  > reccomended_tags.bcf
+
+bcftools view reccomended_tags.vcf.gz | grep '#CHROM' | tail -n 1 | tr '\t' '\n' | tail -n+10 | awk '{print $1 "\t" $1}' > sample_order.txt
+
+plink --bcf reccomended_tags.bcf \
+  --autosome \
+  --keep-allele-order \
+  --vcf-idspace-to _ \
+  --double-id \
+  --allow-extra-chr 0 \
+  --make-bed \
+  --indiv-sort file sample_order.txt \
+  --bcf-half-call h \
+  --out tmp_bcf
+
+
+
+
+bcftools view reccomended_tags.vcf.gz | head -n 100 | grep 'CHROM' | tr '\t' '\n' | grep -v 'Control' | tail -n+11 > filter_samples.txt
+bcftools norm -m-any reccomended_tags.vcf.gz | bcftools view -o reccomended_tags_norm_subset.vcf.gz - -S filter_samples.txt
+
+bcftools view reccomended_tags_norm_subset.vcf.gz | grep '#CHROM' | tail -n 1 | tr '\t' '\n' | tail -n+10 | awk '{print $1 "\t" $1}' > sample_order.txt
+
+
+plink --vcf reccomended_tags_norm_subset.vcf.gz \
+  --autosome \
+  --keep-allele-order \
+  --vcf-idspace-to _ \
+  --double-id \
+  --allow-extra-chr 0 \
+  --make-bed \
+  --indiv-sort file sample_order.txt \
+  --vcf-half-call h \
+  --out hg
+```
+
+
+## Calculate minor allele frequency, genotypic missingness, heterozygous calls
+
+```{bash,eval=F}
+plink --bfile hg \
+  --freq \
+  --missing \
+  --het \
+  --allow-no-sex \
+  --out hg
+```
+
+ - N_MISS = Number of missing SNPs
+ - N_GENO = Number of non-obligatory missing genotypes
+ - F_MISS = Proportion of missing SNPs
+
+## Plot distribution of MAF and genotypic missingness
+
+```{bash,eval=F}
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/maf_dist.R
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/miss_dist.R
+```
+
+```{R,eval=F}
+library(tidyverse)
+library(janitor)
+
+read.table("hg.het") %>%
+    row_to_names(1) %>% 
+    mutate_at(vars("F", "N(NM)", "E(HOM)", "O(HOM)"), as.numeric) %>% 
+    rename_with(~ str_remove_all(., "[\\(\\)\\[\\]\\{\\}]")) %>%
+    summarise(obs_hom_count = mean(OHOM), exp_hom_count = mean(EHOM), n_geno = mean(NNM), inbreeding = mean(F), het_count = mean(NNM) - mean(OHOM)) 
+```
+
+### Apply filters for missingess, HW, MAF, and LD
+### Generate data for different MAF thresholds
+
+ - first recode creates the intial .map and .ped files
+ - recode generates new .ped and .map files
+ - --make-bed generates .bed, .bim and .fam files
+ - -mind filters per sample (missingness)
+ - -geno filters per variant (missingness)
+
+**FILTERED:**
+ - exclude variants with > 20% missing alleles
+ - exclude variants with minor allele frequencies < 5%
+ - exclude samples with > 5% missing alleles
+
+Values selected based on the distrbutions plotted previously.
+
+MAF (=Minor Allele Frequency) = P(geno=1, Aa)x0.5 + P(geno=2, aa)
+
+**Testing HW**
+plink --bfile hg --hwe 1e-6 --make-bed --out hg_hw
+plink --bfile hg --hwe 1e-4 --make-bed --out hg_hw_2
+
+Remove 2K (1e-6) and 6K (1e-4) variants
+
+**repeat below for missingess of 20 and 5%
+
+cp hg* fastLMM/geno_5
+cd fastLMM/geno_5
+
+```{bash,eval=F}
+plink --bfile hg --recode --set-hh-missing --out cleaned
+plink --file cleaned --geno 0.05 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --file cleaned --mind 0.05 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --bfile cleaned --hwe 1e-6 --make-bed --out hw
+plink --bfile hw --recode --out hw
+plink --file hw --maf 0.05 --make-bed --out hw_maf
+plink --bfile hw_maf --recode --out hw_maf
+plink --file hw_maf --indep-pairwise 50 5 0.5 --out hw_maf_ld
+plink --bfile hw_maf --recode --make-bed --exclude hw_maf_ld.prune.out --out hw_maf_ld
+```
+
+
+################################################################## WIP
+
+
+# Run PCA, NJT and ADMIXTURE
+
+# ADMIXTURE
+
+ADMIXTURE is a clustering software that infers populations and ancestries. It requires unlinked SNPs in PLINK format, specifically the .bed (binary allelic genotype table) file as input. Here we used the "cleaned.bim" file previously created (filtered for MAF and GM).
+
+**NB** ADMIXTURE does not accept chromosome names that are not human chromosomes and so make sure the first column is 0.
+
+Steps:
+    - identify the best K value = the number of ancestral populations you believe to be present. From the previous analyses it looks like there is 3 (Mn, Mf and Peninsular), however, you can run several and then compare.
+    - collect the cv errors 
+    - plot the results in R
+
+```{bash,eval=F}
+export PATH=$PATH:/g/data/pq84/bin/admixture_linux-1.3.0/
+mkdir admixture
+
+for i in {1..10}
+    do admixture --cv hw_maf_ld.bed $i > admixture/log${i}.out
+done
+
+mv *P *Q admixture
+
+cd admixture
+
+awk '/CV/ {print $3,$4}' *out | cut -c 4,7-20 > Pk.cv.error
+```
+
+## Use PLINK to create PCA and MDS data, and a distance matrix (identity-by-state)
+
+The different functions:
+    --cluster is MDS
+    --distance is identity by state
+    --genome is identity by decent
+        unbounded - "The underlying P(IBD=0/1/2) estimator sometimes yields numbers outside the range [0,1]; by default, these are clipped. The 'unbounded' modifier turns off this clipping."
+        nudge - "Then, if PI_HAT2 < P(IBD=2), 'nudge' adjusts the final estimates to P(IBD=0) := (1-p2), P(IBD=1) := 2p(1-p), and P(IBD=2) := p2, where p is the current PI_HAT."
+
+```{bash,eval=F}
+plink --bfile hw_maf_ld --cluster --mds-plot 10 --out Pk
+plink --bfile hw_maf_ld --pca --out Pk
+plink --bfile hw_maf_ld --distance square --out Pk
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/ordination_plots.R
+```
+
+# Add metadata
+
+```{bash,eval=F}
+grep '#CHROM' $VCF/reccommended.vcf | sed 's/.CEL//g' | tr '\t' '\n' | sed 's/.*WES//g' | sed 's/.*_//g' | tail -n+10 > samples.txt
+```
+
+```{R,eval=F}
+library(tidyverse)
+library(janitor)
+library(readxl)
+
+full_data <- read.table("samples.txt") %>%
+    filter(!grepl("Control", V1)) %>% 
+    rename(Sample = V1) %>%
+    mutate(Sample = str_to_upper(Sample)) %>%
+    left_join(
+        read_csv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/full_dataset_011223.csv") %>%
+            select(studycode, sevemal, parasitemia, age, sex) %>%
+            rename(Sample = studycode) %>%
+            mutate(Sample = str_to_upper(Sample))
+    ) %>%
+    mutate(sevemal = ifelse(grepl("Um", sevemal), "Um", 
+        ifelse(sevemal == "1" | grepl("Sm", sevemal), "Sm",
+        ifelse(sevemal == "0"| grepl("Um", sevemal), "Um", .$sevemal)))) 
+
+# Controls    
+control_data <- full_data %>%
+    #filter(is.na(parasitemia) & is.na(sevemal)) %>% 
+    filter(grepl("QEC", Sample)) %>% 
+    select(!c(sevemal, parasitemia)) %>% 
+    left_join(
+        read_xlsx("QECK_QEC_QECF_controls_combined_3.2.21.xlsx") %>%
+            add_column(sevemal = "Control") %>%
+            add_column(parasitemia = NA) %>%
+            select(code, sevemal, parasitemia, age, sex) %>%
+            rename(Sample = code)
+    ) %>%
+    add_column(case = "Control") 
+
+
+# Case Control - controls and cases
+cc_data <- full_data %>%
+    filter(grepl("CCK", Sample) | grepl("CCM", Sample)) %>%
+    select(Sample) %>%
+    left_join(
+        read_xlsx("A_CC_master_19.6.16.xlsx") %>%
+            rename(Sample = studyid)
+    ) %>%
+    select(Sample, case, code, gend, age, pc, sevemal) %>%
+    mutate(sample2 = code) %>% 
+    rename(sevemal2 = sevemal) %>%
+    left_join(
+        read_csv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/metadata/full_dataset_011223.csv") %>%
+            select(studycode, sevemal, parasitemia, age) %>%
+            rename(sample2 = studycode) %>%
+            mutate(sample2 = str_to_upper(sample2))
+    ) %>% 
+    mutate(parasitemia = ifelse(is.na(parasitemia), pc, parasitemia)) %>%
+    mutate(sevemal = ifelse(is.na(sevemal), sevemal2, sevemal)) %>%
+    mutate(sevemal = ifelse(grepl("Um", sevemal), "Um", 
+        ifelse(sevemal == "1" | grepl("Sm", sevemal), "Sm",
+        ifelse(sevemal == "0"| grepl("Um", sevemal), "Um", .$sevemal)))) %>%
+    mutate(sex = ifelse(grepl("F", gend), "F", ifelse(grepl("M", gend), "M", gend))) %>% 
+    select(Sample, case, sevemal, parasitemia, age, sex)
+
+# join back to full_data to see what is still missing
+
+complete_data <- full_data %>% 
+    na.omit() %>%
+    add_column(case = "Case") %>% 
+    rbind(control_data) %>% 
+    rbind(cc_data)
+
+hospcount_data <- full_data %>%
+    select(Sample) %>%
+    anti_join(
+        complete_data %>% 
+            select(Sample), 
+        "Sample") %>% 
+    left_join(
+        read_xlsx("Sabah_MASTER_patientsummary_22.2.23.xlsx") %>%
+            select(code, sevmal_baseline, hospcount, age, sex) %>% # samples that don't have study parasitemia and so we use hosp count
+            rename(Sample = code, sevemal = sevmal_baseline, parasitemia = hospcount) 
+    ) %>%
+    mutate(sevemal = ifelse(grepl("Um", sevemal), "Um",
+        ifelse(grepl("Sm", sevemal), "Sm", sevemal))) %>%
+    add_column(case = "Case")
+
+complete_data <- complete_data %>% 
+    rbind(
+        hospcount_data %>%
+            filter(!is.na(parasitemia)) 
+        ) 
+
+ic_data <- full_data %>%
+    select(Sample, sevemal, parasitemia, age, sex) %>%
+    anti_join(
+        complete_data %>% 
+            select(Sample), 
+        "Sample") %>% 
+    select(-parasitemia) %>%
+    left_join(
+        read_xlsx("Sabah_MASTER_patientsummary_22.2.23.xlsx") %>%
+            select(code, icnum) %>%
+            rename(Sample = code) 
+    )  %>% 
+    mutate(icnum = ifelse(grepl("NA", icnum), NA, icnum)) %>%
+    left_join(
+        read_xlsx("SMS_Single_Mastersheet-06-02-2022.xlsx", sheet = 4) %>%
+            select(nt_ic, idskks_parasitecount) %>% 
+            rename(icnum = nt_ic, parasitemia = idskks_parasitecount) %>% 
+            mutate(icnum = ifelse(grepl("NA", icnum), NA, icnum)), na_matches = "never"
+    ) %>%
+    select(!icnum) %>%
+    add_column(case = "Case")
+
+complete_data <- complete_data %>% 
+    rbind(ic_data) %>%
+    filter(!is.na(age))
+
+
+# adding updated controls
+updated_controls <- full_data %>%
+    select(Sample, sevemal, parasitemia, age, sex) %>%
+    anti_join(
+        complete_data %>% 
+            select(Sample), 
+        "Sample") %>% 
+    select(Sample) %>%
+    left_join(
+        read_xlsx("QECK_QEC_QECF_controls_combined_19.6.24.xlsx") %>% 
+                select(code, age, sex) %>%
+                rename(Sample = code) 
+    ) %>%
+    mutate(sex = ifelse(grepl("F", sex), "F", ifelse(grepl("M", sex), "M", NA))) %>%
+    add_column(sevemal = "Control") %>%
+    add_column(parasitemia = NA) %>%
+    add_column(case = "Control") 
+
+complete_data <- complete_data %>% 
+    rbind(updated_controls) %>%
+    arrange(sevemal) %>%
+    mutate(sevemal = ifelse(grepl("UM", sevemal), "Um", 
+        ifelse(grepl("SM", sevemal), "Sm", sevemal))) %>%
+    mutate(sevemal = ifelse(case == "Control", "Control", sevemal)) 
+
+complete_data %>%
+    write_tsv("gwas_metadata.tsv")
+
+# alpha globin - subset that has alpha globin values
+read_xlsx("Alpha_globin_metadata_for_Hans_23.3.23.xlsx") %>%
+    select(code, hba37, hba42, hbacs) %>%
+    rename(Sample = code) %>%
+    left_join(complete_data) %>% 
+    filter(!is.na(case)) %>%
+    write_tsv("gwas_metadata_hba.tsv")
+```
+
+
+################################################################## WIP ^
+
+# GWAS with fastLMM - severity
+
+### Set up metadata for analyses
+### Repeat below for different MAF thresholds
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+
+gwas_metadata <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv")
+
+# Basic model
+meta_combined <- read.table("hw_maf.fam", sep =" ") %>% 
+    mutate(Sample = str_remove(V1, ".*WES")) %>% 
+    mutate(Sample = str_remove(Sample, ".CEL")) %>%
+    mutate(Sample = str_remove(Sample, ".*_")) %>% 
+    left_join(gwas_metadata) 
+    
+
+Plink_fam <- meta_combined %>%
+    select(-Sample) %>%
+    select(1:5, sevemal) %>%
+    mutate(sevemal = ifelse(grepl("Control", sevemal), 1, 
+        ifelse(grepl("Um", sevemal), 2, 
+        ifelse(grepl("Sm", sevemal), 3, 0))))
+
+# updated fam file
+write.table(Plink_fam, "hw_maf.fam", quote = FALSE, sep = " ", col.names = FALSE, row.names = FALSE)
+
+# samples to exclude
+Plink_fam %>% 
+    mutate(sevemal = as.numeric(as.character(sevemal))) %>% 
+    filter(is.na(sevemal) | sevemal == 1) %>% 
+    unique() %>%
+    write_tsv("samples_to_exclude.tsv", col_names=F)
+
+# Covariate models
+## metadata - covariates
+meta_combined %>%
+    select(-Sample) %>%
+    mutate(parasitemia = ifelse(grepl("Control", case), 0, parasitemia)) %>%
+    na.omit() %>%
+    mutate(sevemal = ifelse(grepl("Control", sevemal), 1, 
+        ifelse(grepl("Um", sevemal), 2, 
+        ifelse(grepl("Sm", sevemal), 3, 0)))) %>% 
+	mutate(sex = case_when(
+		sex %in% c("F", "Female", "female") ~ 1,  # PLINK: 1 = male, 2 = female (so you might want to reverse this)
+		sex %in% c("M", "Male", "male") ~ 2,
+		TRUE ~ NA_real_
+	)) %>%
+    select(V1, V2, age, sex) %>% 
+    write_tsv("multi_column_covar.fam", col_names = F)
+
+## samples to exclude 
+meta_combined %>%
+    select(-Sample) %>%
+    mutate(parasitemia = ifelse(grepl("Control", case), 0, parasitemia)) %>%
+    filter(if_any(everything(), is.na) | sevemal == "Control") %>% 
+    write_tsv("samples_to_exclude_covar.tsv", col_names = F)
+
+# Alpha globin subset
+## metadata - covariates
+meta_combined %>% 
+    left_join(
+        read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata_hba.tsv") %>%
+            select(Sample, hba37)
+    ) %>% 
+    mutate(parasitemia = ifelse(grepl("Control", case), 0, parasitemia)) %>%
+    filter(!is.na(hba37)) %>% 
+    select(V1, V2, age, sex, hba37)  %>% # removed parasitemia
+	mutate(sex = case_when(
+		sex %in% c("F", "Female", "female") ~ 1,  # PLINK: 1 = male, 2 = female (so you might want to reverse this)
+		sex %in% c("M", "Male", "male") ~ 2,
+		TRUE ~ NA_real_
+	)) %>%
+    write_tsv("multi_column_covar_hba_subset.fam", col_names = F)
+
+## samples to exclude
+meta_combined %>% 
+    left_join(
+        read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata_hba.tsv") %>%
+            select(Sample, hba37)
+    ) %>% 
+    mutate(parasitemia = ifelse(grepl("Control", case), 0, parasitemia)) %>%
+    filter(if_any(everything(), is.na) | sevemal == "Control") %>%
+    write_tsv("samples_to_exclude_covar_hba_subset.tsv", col_names = F)
+```
+
+### Generate recoded data for fastLMM input
+
+```{bash,eval=F}
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude.tsv --out fastLMM
+plink --file fastLMM --indep-pairwise 50 5 0.5 --out fastLMM_ld
+plink --bfile fastLMM --recode --make-bed --exclude fastLMM_ld.prune.out --out fastLMM_ld
+cat fastLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_clean.fam
+
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude_covar.tsv --out fastLMM_covar
+plink --file fastLMM_covar --indep-pairwise 50 5 0.5 --out fastLMM_covar_ld
+plink --bfile fastLMM_covar --recode --make-bed --exclude fastLMM_covar_ld.prune.out --out fastLMM_covar_ld
+cat fastLMM_covar.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_covar_clean.fam
+
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude_covar_hba_subset.tsv --out fastLMM_hba
+plink --file fastLMM_hba --indep-pairwise 50 5 0.5 --out fastLMM_hba_ld
+plink --bfile fastLMM_hba --recode --make-bed --exclude fastLMM_hba_ld.prune.out --out fastLMM_hba_ld
+cat fastLMM_hba.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_hba_clean.fam
+
+python3 /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/fastlmm_hg_updated.py 
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_hg_updated.R
+
+rm -f fast*
+```
+
+
+# R plots - change P value threshold 5*10^-8
+
+
+
+# Comparison of SNP numbers between SGVP and Axiom and 1000 genomes
+
+**Run below in appropriate directories can numbers for each, then move to analyses directory**
+
+```{bash,eval=F}
+for file in *bim; do
+  wc -l "$file" >> no_imputation_geno5.txt
+done
+
+mv no_imputation_geno5.txt /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses
+```
+
+
+# Get gene annotations from annotated VCF
+
+```{bash,eval=F}
+awk '{print $4}' sig_snps_testing_K0_ld.txt | sed -e 's/"//g' > grep_patterns.txt
+bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sig_snps_testing_K0_ld_annotation.txt
+
+awk '{print $4}' sug_snps_testing_K0_ld.txt | sed -e 's/"//g' > grep_patterns.txt
+bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sug_snps_testing_K0_ld_annotation.txt
+```

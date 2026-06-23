@@ -1,0 +1,750 @@
+# X Chromosome Analysis
+
+```{bash,eval=F}
+module load bcftools/1.12
+module load java/jdk-8.40 
+module load R/4.3.1 
+export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+
+source /g/data/pq84/python-3.9.2/bin/activate
+export PATH=$PATH:/g/data/pq84/bin/admixture_linux-1.3.0/
+
+
+FASTA="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/ref_genomes/human/GRCh38.p14/ncbi_dataset/data/GCF_000001405.40/"
+VCF="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export"
+
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses
+```
+
+# Sex associated with severity or parasitemia
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+library(broom)
+
+gwas_metadata <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv")
+
+cases_df <- gwas_metadata %>%
+	filter(case == "Case") %>%
+	mutate(
+		sevemal = factor(sevemal),
+		sex = factor(sex)
+	)
+
+cases_df$sevemal <- relevel(cases_df$sevemal, ref = "Um")
+
+#  Sex as predictor of severity
+
+# Unadjusted
+severity_sex_glm <- glm(
+	sevemal ~ sex,
+	data = cases_df,
+	family = binomial()
+	)
+
+# Age-adjusted
+severity_sex_age_glm <- glm(
+	sevemal ~ sex + age,
+	data = cases_df,
+	family = binomial()
+	)
+
+# Odds ratios + CIs
+severity_sex_results <- tidy(severity_sex_glm, conf.int = TRUE, exponentiate = TRUE)
+severity_sex_age_results <- tidy(severity_sex_age_glm, conf.int = TRUE, exponentiate = TRUE)
+
+severity_sex_results
+severity_sex_age_results
+
+# 4. Sex as predictor of parasitemia
+
+paras_df <- cases_df %>%
+	filter(!is.na(parasitemia), parasitemia > 0) %>%
+	mutate(
+		log10_parasitemia = log10(parasitemia)
+	)
+
+paras_df %>% count(sex)
+paras_df %>% summarise(
+	n = n(),
+	min_parasitemia = min(parasitemia),
+	median_parasitemia = median(parasitemia),
+	max_parasitemia = max(parasitemia)
+	)
+
+# Unadjusted, raw parasitemia
+paras_sex_lm <- lm(
+	parasitemia ~ sex,
+	data = paras_df
+	)
+
+# Age-adjusted, raw parasitemia
+paras_sex_age_lm <- lm(
+	parasitemia ~ sex + age,
+	data = paras_df
+	)
+
+# Unadjusted, log10 parasitemia
+logparas_sex_lm <- lm(
+	log10_parasitemia ~ sex,
+	data = paras_df
+	)
+
+# Age-adjusted, log10 parasitemia
+logparas_sex_age_lm <- lm(
+	log10_parasitemia ~ sex + age,
+	data = paras_df
+	)
+
+paras_sex_results <- tidy(paras_sex_lm, conf.int = TRUE)
+paras_sex_age_results <- tidy(paras_sex_age_lm, conf.int = TRUE)
+logparas_sex_results <- tidy(logparas_sex_lm, conf.int = TRUE)
+logparas_sex_age_results <- tidy(logparas_sex_age_lm, conf.int = TRUE)
+
+paras_sex_results
+paras_sex_age_results
+logparas_sex_results
+logparas_sex_age_results
+
+
+
+# Severity ~ log10(parasitemia)
+
+# Parasitemia subset
+paras_df <- cases_df %>%
+	filter(!is.na(parasitemia), parasitemia > 0) %>%
+	mutate(
+		log10_parasitemia = log10(parasitemia)
+	)
+
+# Unadjusted
+sev_logparas_glm <- glm(
+	sevemal ~ log10_parasitemia,
+	data = paras_df,
+	family = binomial()
+	)
+
+# Adjusted
+sev_logparas_age_sex_glm <- glm(
+	sevemal ~ log10_parasitemia + age + sex,
+	data = paras_df,
+	family = binomial()
+	)
+
+sev_logparas_results <- tidy(sev_logparas_glm, conf.int = TRUE, exponentiate = TRUE)
+sev_logparas_age_sex_results <- tidy(sev_logparas_age_sex_glm, conf.int = TRUE, exponentiate = TRUE)
+
+sev_logparas_results
+sev_logparas_age_sex_results
+
+# 3. Descriptive summaries
+
+
+# Median parasitemia by severity
+paras_df %>%
+	group_by(sevemal) %>%
+	summarise(
+		n = n(),
+		median_parasitemia = median(parasitemia),
+		IQR_parasitemia = IQR(parasitemia),
+		median_log10_parasitemia = median(log10_parasitemia),
+		.groups = "drop"
+	)
+
+
+# Figures
+
+## Data prep
+
+cases_df <- gwas_metadata %>%
+	filter(case == "Case") %>%
+	mutate(
+			sex = str_trim(sex),
+			sex = case_when(
+				sex == "F" ~ "Female",
+				sex == "M" ~ "Male",
+				TRUE ~ NA_character_
+			),
+			sex = factor(sex, levels = c("Female", "Male")),
+			severity = case_when(
+				sevemal == "Sm" ~ "Severe",
+				sevemal == "Um" ~ "Non-severe",
+				TRUE ~ NA_character_
+			),
+			severity = factor(severity, levels = c("Non-severe", "Severe")),
+			severe_bin = case_when(
+				severity == "Severe" ~ 1,
+				severity == "Non-severe" ~ 0,
+				TRUE ~ NA_real_
+			),
+			log10_parasitemia = if_else(!is.na(parasitemia) & parasitemia > 0, log10(parasitemia), NA_real_)
+	)
+
+## Filter to rows with interpretable severity coding
+cases_df_plot <- cases_df %>%
+  filter(!is.na(severe_bin) & !is.na(sex))
+
+## Output directory
+outdir <- "figure1_candidate_plots"
+dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
+
+## Quick checks
+cases_df_plot %>% count(severity)
+cases_df_plot %>% count(sex, severity)
+
+## Shared plotting theme
+
+plot_theme <- theme_minimal() +
+	theme(
+		text = element_text(colour = "black"),
+		strip.text = element_text(size = 22, colour = "black"),
+		axis.text.x = element_text(size = 20, colour = "black"),
+		axis.text.y = element_text(size = 20, hjust = 1, colour = "black"),
+		axis.title = element_text(size = 22, colour = "black"),
+		legend.position = "bottom",
+		legend.text = element_text(size = 18, colour = "black"),
+		legend.title = element_text(size = 20, colour = "black"),
+		panel.grid = element_blank(),
+		panel.border = element_blank(),
+		axis.line.x = element_line(linewidth = 1.5, colour = "black"),
+		axis.line.y = element_line(linewidth = 1.5, colour = "black"),
+		axis.ticks.x = element_line(linewidth = 1.5, colour = "black"),
+		axis.ticks.y = element_line(linewidth = 1.5, colour = "black"),
+		axis.ticks.length = unit(6, "pt")
+	)
+
+sex_cols <- c(
+	"Female" = "#f57d15",
+	"Male"   = "#414487"
+	)
+
+severity_cols <- c(
+	"Non-severe" = "#d44842",
+	"Severe"     = "#22a884"
+	)
+
+
+
+##. Severity by sex (proportion severe)
+
+severity_sex_df <- cases_df_plot %>%
+	mutate(
+		severity_label = if_else(severe_bin == 1, "Severe", "Non-severe")
+	) %>%
+	count(sex, severity_label) %>%
+	group_by(sex) %>%
+	mutate(prop = n / sum(n)) %>%
+	ungroup()
+
+export_plot <- ggplot(severity_sex_df, aes(x = sex, y = prop, fill = severity_label)) +
+	geom_col(width = 0.75, colour = "black", linewidth = 0.6) +
+	scale_fill_manual(
+		name = "Severity",
+		values = severity_cols
+	) +
+	scale_y_continuous(
+		name = "Proportion",
+		limits = c(0, 1),
+		expand = c(0.01, 0.01)
+	) +
+	xlab("Sex") +
+	plot_theme
+
+ggsave(
+	export_plot,
+	filename = file.path(outdir, "severity_by_sex_proportion.png"),
+	width = 8,
+	height = 7,
+	dpi = 300
+)
+
+## Severity vs age (logistic fit)
+
+export_plot <- ggplot(cases_df_plot, aes(x = age, y = severe_bin)) +
+	geom_jitter(
+		aes(fill = sex),
+		shape = 21,
+		colour = "black",
+		stroke = 0.5,
+		alpha = 0.6,
+		size = 4,
+		height = 0.05,
+		width = 0
+	) +
+	geom_smooth(
+		method = "glm",
+		method.args = list(family = "binomial"),
+		colour = "black",
+		linewidth = 1.5,
+		se = TRUE
+	) +
+	scale_fill_manual(
+		name = "Sex",
+		values = sex_cols
+	) +
+	scale_y_continuous(
+		name = "Probability of severe malaria",
+		breaks = c(0, 1),
+		labels = c("Non-severe", "Severe"),
+		limits = c(-0.05, 1.05)
+	) +
+	xlab("Age (years)") +
+	plot_theme
+
+ggsave(
+	export_plot,
+	filename = file.path(outdir, "severity_vs_age_logistic.png"),
+	width = 10,
+	height = 7,
+	dpi = 300
+	)
+
+## Parasitemia by sex (log10 scale)
+
+paras_df <- cases_df_plot %>%
+  filter(!is.na(log10_parasitemia))
+
+export_plot <- ggplot(paras_df, aes(x = sex, y = log10_parasitemia)) +
+	geom_violin(
+		aes(fill = sex),
+		alpha = 0.5,
+		colour = NA,
+		width = 0.9
+	) +
+	geom_jitter(
+		aes(fill = sex),
+		shape = 21,
+		colour = "black",
+		stroke = 0.5,
+		alpha = 0.65,
+		size = 3.5,
+		width = 0.12
+	) +
+	scale_fill_manual(
+		name = "Sex",
+		values = sex_cols
+	) +
+	ylab(expression(log[10] * " parasitemia (parasites/" * mu * "L)")) +
+	xlab("Sex") +
+	plot_theme
+
+ggsave(
+	export_plot,
+	filename = file.path(outdir, "parasitemia_by_sex_log10.png"),
+	width = 8,
+	height = 7,
+	dpi = 300
+	)
+
+## Parasitemia vs age (log10 scale)
+
+export_plot <- ggplot(paras_df, aes(x = age, y = log10_parasitemia)) +
+	geom_point(
+		alpha = 0.35,
+		size = 5
+	) +
+	geom_point(
+		aes(fill = sex),
+		shape = 21,
+		colour = "black",
+		stroke = 0.5,
+		alpha = 0.5,
+		size = 5
+	) +
+	geom_smooth(
+		method = "lm",
+		colour = "black",
+		linewidth = 1.5,
+		se = TRUE
+	) +
+	scale_fill_manual(
+		name = "Sex",
+		values = sex_cols
+	) +
+	xlab("Age (years)") +
+	ylab(expression(log[10] * " parasitemia (parasites/" * mu * "L)")) +
+	plot_theme +
+	scale_x_continuous(expand = expansion(mult = c(0.02, 0.02)))
+
+ggsave(
+	export_plot,
+	filename = file.path(outdir, "parasitemia_vs_age_log10.png"),
+	width = 10,
+	height = 7,
+	dpi = 300
+	)
+
+## Parasitemia by severity (log10 scale)
+
+paras_df <- paras_df %>%
+	mutate(
+		severity_label = if_else(severe_bin == 1, "Severe", "Non-severe"),
+		severity_label = factor(severity_label, levels = c("Non-severe", "Severe"))
+	)
+
+export_plot <- ggplot(paras_df, aes(x = severity_label, y = log10_parasitemia)) +
+	geom_violin(
+		aes(fill = severity_label),
+		alpha = 0.5,
+		colour = NA,
+		width = 0.9
+	) +
+	geom_jitter(
+		aes(fill = severity_label),
+		shape = 21,
+		colour = "black",
+		stroke = 0.7,
+		alpha = 0.5,
+		size = 5,
+		width = 0.12
+	) +
+	scale_fill_manual(
+		name = "Severity",
+		values = severity_cols
+	) +
+	xlab("Severity") +
+	ylab(expression(log[10] * " parasitemia (parasites/" * mu * "L)")) +
+	plot_theme
+
+ggsave(
+	export_plot,
+	filename = file.path(outdir, "parasitemia_by_severity_log10.png"),
+	width = 8,
+	height = 7,
+	dpi = 300
+	)
+
+## Severity vs parasitemia (logistic fit)
+
+export_plot <- ggplot(paras_df, aes(x = log10_parasitemia, y = severe_bin)) +
+	geom_jitter(
+		aes(fill = severity_label),
+		shape = 21,
+		colour = "black",
+		stroke = 0.7,
+		alpha = 0.5,
+		size = 5,
+		height = 0.05,
+		width = 0
+	) +
+	geom_smooth(
+		method = "glm",
+		method.args = list(family = "binomial"),
+		colour = "black",
+		linewidth = 1.5,
+		se = TRUE
+	) +
+	scale_fill_manual(
+		name = "Severity",
+		values = severity_cols
+	) +
+	scale_y_continuous(
+		name = "Probability of severe malaria",
+		breaks = c(0, 1),
+		labels = c("Non-severe", "Severe"),
+		limits = c(-0.05, 1.05)
+	) +
+	xlab(expression(log[10] * " parasitemia (parasites/" * mu * "L)")) +
+	plot_theme
+
+ggsave(
+	export_plot,
+	filename = file.path(outdir, "severity_vs_parasitemia_logistic.png"),
+	width = 10,
+	height = 7,
+	dpi = 300
+	)
+
+## Age by severity
+
+export_plot <- ggplot(paras_df, aes(x = severity_label, y = age)) +
+	geom_violin(
+		aes(fill = severity_label),
+		alpha = 0.5,
+		colour = NA,
+		width = 0.9
+	) +
+	geom_jitter(
+		aes(colour = sex),
+		alpha = 0.65,
+		size = 3.5,
+		width = 0.12
+	) +
+	scale_fill_manual(
+		name = "Severity",
+		values = severity_cols
+	) +
+	scale_colour_manual(
+		name = "Sex",
+		values = sex_cols
+	) +
+	xlab("Severity") +
+	ylab("Age (years)") +
+	plot_theme
+
+ggsave(
+	export_plot,
+	filename = file.path(outdir, "age_by_severity.png"),
+	width = 10,
+	height = 7,
+	dpi = 300
+	)
+
+## Parasitemia by sex and severity (faceted)
+
+export_plot <- ggplot(paras_df, aes(x = sex, y = log10_parasitemia)) +
+	geom_violin(
+		aes(fill = sex),
+		alpha = 0.5,
+		colour = NA,
+		width = 0.9
+	) +
+	geom_jitter(
+		aes(fill = sex),
+		shape = 21,
+		colour = "black",
+		stroke = 0.5,
+		alpha = 0.65,
+		size = 3.5,
+		width = 0.12
+	) +
+	facet_wrap(~ severity_label) +
+	scale_fill_manual(
+		name = "Sex",
+		values = sex_cols
+	) +
+	xlab("Sex") +
+	ylab(expression(log[10] * " parasitemia (parasites/" * mu * "L)")) +
+	plot_theme
+
+ggsave(
+	export_plot,
+	filename = file.path(outdir, "parasitemia_by_sex_facet_severity.png"),
+	width = 12,
+	height = 7,
+	dpi = 300
+	)
+```
+
+
+
+# 1000 Genomes Project
+
+http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20201028_3202_phased/
+
+# Download and wrangle data from 1000 genomes project - for imputation and population structure
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/1000G_VCFs
+
+mkdir x_chrom
+cd x_chrom
+
+source regenie/bin/activate
+```
+
+# Extract chromosome X
+**WHAT IS THE INPUT VCF HERE?**
+
+```{bash,eval=F}
+bcftools view -r X input.vcf.gz -Oz -o chrX.study.vcf.gz
+bcftools index chrX.study.vcf.gz
+
+bcftools view -r X reference.vcf.gz -Oz -o chrX.ref.vcf.gz
+bcftools index chrX.ref.vcf.gz
+```
+
+# Define PAR regions
+
+PAR1: X:10000-2781479
+PAR2: X:155701383-156030895
+
+```{bash,eval=F}
+# PAR
+bcftools view -r X:10000-2781479 chrX.study.vcf.gz -Oz -o chrX_PAR1.study.vcf.gz
+bcftools view -r X:155701383-156030895 chrX.study.vcf.gz -Oz -o chrX_PAR2.study.vcf.gz
+
+# non-PAR
+bcftools view -r X:2781480-155701382 chrX.study.vcf.gz -Oz -o chrX_nonPAR.study.vcf.gz
+```
+
+```{bash,eval=F}
+# PAR
+bcftools view -r X:10000-2781479 chrX.ref.vcf.gz -Oz -o chrX_PAR1.ref.vcf.gz
+bcftools view -r X:155701383-156030895 chrX.ref.vcf.gz -Oz -o chrX_PAR2.ref.vcf.gz
+
+# non-PAR
+bcftools view -r X:2781480-155701382 chrX.ref.vcf.gz -Oz -o chrX_nonPAR.ref.vcf.gz
+```
+
+# QC (important for X)
+
+Make sure:
+	•	males = haploid
+	•	females = diploid
+
+```{bash,eval}
+plink2 --vcf chrX_nonPAR.study.vcf.gz \
+       --make-pgen \
+       --out chrX_nonPAR
+
+plink2 --pfile chrX_nonPAR --check-sex
+```
+
+
+# Phasing with SHAPEIT5 (sex-aware)
+
+## PAR
+
+```{bash,eval=F}
+mkdir -p axiom_phasing
+mkdir -p 1000g_phasing
+mkdir -p 1000g_imputed
+```
+
+```{bash,eval=F}
+phase_common_static \
+  --input chrX_PAR1.study.vcf.gz \
+  --map /g/data/.../chrX.b38.gmap.gz \
+  --region X:10000-2781479 \
+  --output axiom_phasing/phased_chrX_PAR1.bcf \
+  --log axiom_phasing/phased_chrX_PAR1.log
+```
+
+## non-PAR
+
+sex_file.txt format:
+sample1 M
+sample2 F
+
+```{bash,eval=F}
+phase_common_static \
+  --input chrX_nonPAR.study.vcf.gz \
+  --map /g/data/.../chrX.b38.gmap.gz \
+  --region X:2781480-155701382 \
+  --output axiom_phasing/phased_chrX_nonPAR.bcf \
+  --log axiom_phasing/phased_chrX_nonPAR.log \
+  --sex sex_file.txt
+```
+
+# PAR2
+
+```{bash,eval=F}
+phase_common_static \
+  --input chrX_PAR2.study.vcf.gz \
+  --map /g/data/.../chrX.b38.gmap.gz \
+  --region X:155701383-156030895 \
+  --output axiom_phasing/phased_chrX_PAR2.bcf \
+  --log axiom_phasing/phased_chrX_PAR2.log
+```
+
+# Imputation with Minimac4
+
+```{bash,eval=F}
+# PAR1
+
+minimac4 --threads 10 --compress-reference 1000g_phasing/phased_chrX_PAR1.bcf > 1000g_imputed/ref_panel_chrX_PAR1.msav
+
+minimac4 --threads 10 --output-format vcf.gz \
+  1000g_imputed/ref_panel_chrX_PAR1.msav \
+  axiom_phasing/phased_chrX_PAR1.bcf \
+  > 1000g_imputed/imputed_chrX_PAR1.vcf.gz
+
+# NON-PAR
+
+minimac4 --threads 10 --compress-reference 1000g_phasing/phased_chrX_nonPAR.bcf > 1000g_imputed/ref_panel_chrX_nonPAR.msav
+
+minimac4 --threads 10 --output-format vcf.gz \
+  1000g_imputed/ref_panel_chrX_nonPAR.msav \
+  axiom_phasing/phased_chrX_nonPAR.bcf \
+  > 1000g_imputed/imputed_chrX_nonPAR.vcf.gz
+
+# PAR2
+
+minimac4 --threads 10 --compress-reference 1000g_phasing/phased_chrX_PAR2.bcf > 1000g_imputed/ref_panel_chrX_PAR2.msav
+
+minimac4 --threads 10 --output-format vcf.gz \
+  1000g_imputed/ref_panel_chrX_PAR2.msav \
+  axiom_phasing/phased_chrX_PAR2.bcf \
+  > 1000g_imputed/imputed_chrX_PAR2.vcf.gz
+
+```
+
+# Merge imputed x chromosome data
+
+```{bash,eval=F}
+bcftools concat \
+  1000g_imputed/imputed_chrX_PAR1.vcf.gz \
+  1000g_imputed/imputed_chrX_nonPAR.vcf.gz \
+  1000g_imputed/imputed_chrX_PAR2.vcf.gz \
+  -Oz -o 1000g_imputed/imputed_chrX_combined.vcf.gz
+
+bcftools index 1000g_imputed/imputed_chrX_combined.vcf.gz
+```
+
+# Convert to PLINK
+
+```{bash,eval=F}
+DosageConvertor="/g/data/pq84/bin/minimac4-4.1.6-Linux-x86_64/bin/DosageConvertor/release-build/DosageConvertor"
+
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/imputation/1000g
+
+bcftools index 1000g_imputed/imputed_chrX_combined.vcf.gz
+
+$DosageConvertor \
+  --vcfDose 1000g_imputed/imputed_chrX_combined.vcf.gz \
+  --prefix imputed_1000g_chrX \
+  --type plink \
+  --format 1
+```
+
+# REGENIE GWAS (X chromosome)
+
+REQUIRED: covariates.txt format
+FID IID age sex PC1 PC2 PC3 PC4 PC5
+
+```{bash,eval=F}
+regenie \
+  --step 1 \
+  --pgen imputed_1000g_chrX \
+  --phenoFile phenotype.txt \
+  --covarFile covariates.txt \
+  --bsize 1000 \
+  --out chrX_step1
+
+regenie \
+  --step 2 \
+  --pgen imputed_1000g_chrX \
+  --phenoFile phenotype.txt \
+  --covarFile covariates.txt \
+  --pred chrX_step1_pred.list \
+  --bsize 1000 \
+  --out chrX_results
+```
+
+#  REGENIE sex-stratified X GWAS
+
+```{bash,eval=F}
+regenie \
+  --step 2 \
+  --pgen imputed_1000g_chrX \
+  --phenoFile phenotype.txt \
+  --covarFile covariates.txt \
+  --keep males.txt \
+  --pred chrX_step1_pred.list \
+  --bsize 1000 \
+  --out chrX_males
+
+regenie \
+  --step 2 \
+  --pgen imputed_1000g_chrX \
+  --phenoFile phenotype.txt \
+  --covarFile covariates.txt \
+  --keep females.txt \
+  --pred chrX_step1_pred.list \
+  --bsize 1000 \
+  --out chrX_females
+```

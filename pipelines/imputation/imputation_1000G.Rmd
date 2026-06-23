@@ -1,0 +1,1316 @@
+# Imputation and Population structure
+
+```{bash,eval=F}
+module load bcftools/1.12
+module load java/jdk-8.40 
+module load R/4.3.1 
+export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+
+source /g/data/pq84/python-3.9.2/bin/activate
+export PATH=$PATH:/g/data/pq84/bin/admixture_linux-1.3.0/
+
+FASTA="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/data/ref_genomes/human/GRCh38.p14/ncbi_dataset/data/GCF_000001405.40/"
+VCF="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export"
+REGIONS_TO_MASK=""
+
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses
+```
+
+
+# 1000 Genomes Project
+
+http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20201028_3202_phased/
+
+# Download and wrangle data from 1000 genomes project - for imputation and population structure
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/1000G_VCFs
+
+BASE_URL="http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20201028_3202_phased"
+
+for CHR in {8..22}; do
+	FILE="CCDG_14151_B01_GRM_WGS_2020-08-05_chr${CHR}.filtered.shapeit2-duohmm-phased.vcf.gz"
+	wget "${BASE_URL}/${FILE}"
+	wget "${BASE_URL}/${FILE}.tbi"
+done
+
+wget -O 20130606_sample_info.xlsx "http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/working/20130606_sample_info/20130606_sample_info.xlsx"
+```
+
+## Subset to include 20 samples from each population
+
+### Use R to subset metadata and get a list of sample names
+
+```{R,eval=F}
+library(tidyverse)
+library(readxl)
+
+pop_subset <- read_xlsx("20130606_sample_info.xlsx") %>%
+	group_by(Population) %>%
+	slice_head(n = 10) %>%
+	ungroup()
+
+pop_subset %>% 
+	write_tsv("pop_subset.tsv")
+
+pop_subset %>%
+	select(Sample) %>%
+	write_tsv("pop_subset_names.tsv", col_names = FALSE)
+```
+
+### Subset VCF using bcftools
+
+**Check that you end up with approx 10 samples from each cluster, as there may be discordance between the number of samples in the metadata and the number of samples in the VCF**
+
+Subset per chromsome & subset concat after - I was running into issues when attempting to filter on the combined VCF
+
+for i in {2..22}; do sed s/chr1/chr$i/g subset_vcf_1.pbs > subset_vcf_${i}.pbs; done
+
+```{bash,eval=F}
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N 1000Genomes_concat
+#PBS -j oe
+#PBS -m ae
+#PBS -l walltime=8:00:00,mem=80GB,ncpus=10
+#PBS -l storage=gdata/pq84+scratch/pq84
+#PBS -M jacob.westaway@menzies.edu.au
+
+echo "---------------------------------------"
+echo "PBS: Job identifier is $PBS_JOBID"
+echo "PBS: Job name is $PBS_JOBNAME"
+
+echo "---------------------------------------"
+module load bcftools/1.12
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/1000G_VCFs
+
+bcftools concat -Oz -o combined.vcf.gz CCDG_14151_B01_GRM_WGS_2020-08-05_chr*.filtered.shapeit2-duohmm-phased.vcf.gz
+
+bcftools index combined.vcf.gz
+
+bcftools view --force-samples -S pop_subset_names.tsv combined.vcf.gz \
+	| bcftools view -v snps -o 1000g_subset.vcf.gz 
+
+bcftools index 1000g_subset.vcf.gz
+
+echo "Concatenation & subset complete."
+```
+
+# PCA
+## Amend chromsosome names of VCF - for compatibility 
+
+```{bash,eval=F}
+bcftools annotate --rename-chrs chr_map.txt -o 1000g_subset_annotated.vcf.gz 1000g_subset.vcf.gz
+```
+
+## Filter 1000 genome SNPs by axiom data
+
+```{bash,eval=F}
+bcftools query -f '%CHROM\t%POS\n' reccomended_tags.vcf.gz | grep -v -E '28604387|25362248|52618171|45730289|11105220|40843827|40843869|38822759|42720208|151198917' > snp_positions.txt
+bcftools view -T snp_positions.txt 1000g_subset_annotated.vcf.gz -o 1000g_subset_annotated_filtered_target.vcf.gz
+bcftools index -f 1000g_subset_annotated_filtered_target.vcf.gz
+```
+
+## Merge VCF
+
+**First check SNPs are the same in both.**
+
+### After checking, we need to filter reccomended VCF as well so that it has the same as the filtered SGVP VCF
+
+```{bash,eval=F}
+bcftools query -f '%CHROM\t%POS\n' 1000g_subset_annotated_filtered_target.vcf.gz > positions_1000g.txt
+bcftools query -f '%CHROM\t%POS\n' reccomended_tags.vcf.gz > positions_reccomended.txt
+diff positions_reccomended.txt positions_1000g.txt | wc -l
+
+bcftools query -f '%CHROM\t%POS\n' 1000g_subset_annotated_filtered_target.vcf.gz | grep -v -E '28604387|25362248|52618171|45730289|11105220|40843827|40843869|38822759|42720208|151198917'  > snp_positions_2.txt
+bcftools view -T snp_positions_2.txt reccomended_tags.vcf.gz -o reccomended_target.vcf.gz
+bcftools index -f reccomended_target.vcf.gz
+
+
+bcftools merge 1000g_subset_annotated_filtered_target.vcf.gz reccomended_target.vcf.gz -o 1000g_merged.vcf.gz
+bcftools index 1000g_merged.vcf.gz
+```
+
+## Process with PLINK
+
+# Normalise VCF & convert vcf > bcf > plink
+
+**Index reference if needed - /g/data/pq84/malaria/helpful_scripts/index_references.sh**
+
+**Exclude problematic SNPs**
+
+**Exclude control samples**
+
+```{bash,eval=F}
+bcftools view 1000g_merged.vcf.gz | head -n 1000 | grep 'CHROM' | tr '\t' '\n' | grep -v 'Control' | tail -n+11 > filter_samples.txt
+bcftools norm -m-any 1000g_merged.vcf.gz | bcftools view -o 1000g_merged_subset.vcf.gz - -S filter_samples.txt
+
+bcftools view 1000g_merged_subset.vcf.gz| grep '#CHROM' | tail -n 1 | tr '\t' '\n' | tail -n+10 | awk '{print $1 "\t" $1}' > sample_order.txt
+
+mkdir 1000g
+
+plink --vcf 1000g_merged_subset.vcf.gz \
+  --autosome \
+  --keep-allele-order \
+  --vcf-idspace-to _ \
+  --double-id \
+  --allow-extra-chr 0 \
+  --make-bed \
+  --indiv-sort file sample_order.txt \
+  --vcf-half-call h \
+  --out 1000g/hg
+```
+
+
+## Apply filters for missingess, HW, MAF, and LD
+
+ - first recode creates the intial .map and .ped files
+ - recode generates new .ped and .map files
+ - --make-bed generates .bed, .bim and .fam files
+ - -mind filters per sample (missingness)
+ - -geno filters per variant (missingness)
+
+**FILTERED:**
+ - exclude variants with > 20% missing alleles
+ - exclude variants with minor allele frequencies < 5%
+ - exclude samples with > 5% missing alleles
+
+Values selected based on the distrbutions plotted previously.
+
+MAF (=Minor Allele Frequency) = P(geno=1, Aa)x0.5 + P(geno=2, aa)
+
+```{bash,eval=F}
+cd 1000g
+plink --bfile hg --recode --set-hh-missing --out cleaned
+plink --file cleaned --geno 0.05 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --file cleaned --mind 0.05 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --bfile cleaned --hwe 1e-6 --make-bed --out hw
+plink --bfile hw --recode --out hw
+plink --file hw --maf 0.05 --make-bed --out hw_maf
+plink --bfile hw_maf --recode --out hw_maf
+plink --file hw_maf --indep-pairwise 50 5 0.5 --out hw_maf_ld
+plink --bfile hw_maf --recode --make-bed --exclude hw_maf_ld.prune.out --out hw_maf_ld
+```
+
+
+## Plot PCA
+
+The different functions:
+	--cluster is MDS
+	--distance is identity by state
+	--genome is identity by decent
+		unbounded - "The underlying P(IBD=0/1/2) estimator sometimes yields numbers outside the range [0,1]; by default, these are clipped. The 'unbounded' modifier turns off this clipping."
+		nudge - "Then, if PI_HAT2 < P(IBD=2), 'nudge' adjusts the final estimates to P(IBD=0) := (1-p2), P(IBD=1) := 2p(1-p), and P(IBD=2) := p2, where p is the current PI_HAT."
+
+```{bash,eval=F}
+plink --bfile hw_maf_ld --pca --out Pk
+cdd 1
+```
+
+
+```{R,eval=F}
+#Load packages
+library(tidyverse)
+library(viridis)
+
+# PCA
+## Read in metadata
+
+metadata_1000g <- read_tsv("1000g_metadata.txt") %>%
+	rename("sampleid" = "Sample") %>%
+	select(sampleid, Population)
+
+read_tsv("1000g_metadata.txt") %>%
+	select(Population, 'Population Description') %>%
+	unique() %>%
+	write_tsv("1000g_populations.txt")
+
+## Read in data
+pca <- read_table("1000g/Pk.eigenvec", col_names=F) %>%
+	select(-1) %>%
+	rename("sampleid" = "X2") %>%
+	rename_at(vars(starts_with("X")), ~str_replace(., "X.*", paste0("PC", seq_along(.))))
+
+eigenval <- scan("Pk.eigenval")
+
+## Percentage variance explained by each PC
+pve <- data.frame(PC = 1:20, pve = eigenval/sum(eigenval)*100)
+
+pve_plot <- data.frame(PC = 1:20, pve = eigenval/sum(eigenval)*100) %>%
+	ggplot(aes(PC, pve)) + 
+	geom_bar(stat = "identity") + 
+	ylab("Percentage variance explained") + 
+	theme_light()
+
+ggsave("1000g/percentage_variance_explained.png", dpi=300, pve_plot)
+
+## PCA with colour
+pca <- pca %>%
+	left_join(metadata_1000g) %>%
+	mutate(Population = ifelse(is.na(Population), "Unknown", Population))
+
+pca_plot <- ggplot() +
+	geom_point(data = pca %>% filter(Population == "Unknown"), aes(PC1, PC2), size = 1.5, shape = 17) +
+	geom_point(data = pca %>% 
+		filter(Population != "BEB" & Population != "CDX" & Population != "CHB" & Population != "CHS" & Population != "ITU" & Population != "JPT" & Population != "KHV" & Population != "PJL" & Population != "Unknown"), 
+			aes(PC1, PC2), size = 1.5) +
+	geom_point(data = pca %>% 
+		filter(Population == "BEB" | Population == "CDX" | Population == "CHB" | Population == "CHS" | Population == "ITU" | Population == "JPT" | Population == "KHV" | Population == "PJL"), 
+			aes(PC1, PC2, colour = Population), size = 1.5) +
+	#scale_colour_viridis_d() +
+	coord_equal() + 
+	theme_light() + 
+	xlab(paste0("PC1 (", signif(pve$pve[1], 3), "%)")) + 
+	ylab(paste0("PC2 (", signif(pve$pve[2], 3), "%)"))
+
+ggsave("1000g/pca_colour.png", dpi = 300, pca_plot)
+
+
+pca_plot <- ggplot() +
+	geom_point(data = pca %>% filter(Population == "Unknown"), aes(PC1, PC3), size = 1.5, shape = 17) +
+	geom_point(data = pca %>% 
+		filter(Population != "BEB" & Population != "CDX" & Population != "CHB" & Population != "CHS" & Population != "ITU" & Population != "JPT" & Population != "KHV" & Population != "PJL" & Population != "Unknown"), 
+			aes(PC1, PC3), size = 1.5) +
+	geom_point(data = pca %>% 
+		filter(Population == "BEB" | Population == "CDX" | Population == "CHB" | Population == "CHS" | Population == "ITU" | Population == "JPT" | Population == "KHV" | Population == "PJL"), 
+			aes(PC1, PC3, colour = Population), size = 1.5) +
+	#scale_colour_viridis_d() +
+	coord_equal() + 
+	theme_light() + 
+	xlab(paste0("PC1 (", signif(pve$pve[1], 3), "%)")) + 
+	ylab(paste0("PC3 (", signif(pve$pve[3], 3), "%)"))
+
+ggsave("1000g/pca3_colour.png", dpi = 300, pca_plot)
+
+pca_plot <- ggplot() +
+	geom_point(data = pca %>% filter(Population == "Unknown"), aes(PC1, PC4), size = 1.5, shape = 17) +
+	geom_point(data = pca %>% 
+		filter(Population != "BEB" & Population != "CDX" & Population != "CHB" & Population != "CHS" & Population != "ITU" & Population != "JPT" & Population != "KHV" & Population != "PJL" & Population != "Unknown"), 
+			aes(PC1, PC4), size = 1.5) +
+	geom_point(data = pca %>% 
+		filter(Population == "BEB" | Population == "CDX" | Population == "CHB" | Population == "CHS" | Population == "ITU" | Population == "JPT" | Population == "KHV" | Population == "PJL"), 
+			aes(PC1, PC4, colour = Population), size = 1.5) +
+	#scale_colour_viridis_d() +
+	coord_equal() + 
+	theme_light() + 
+	xlab(paste0("PC1 (", signif(pve$pve[1], 3), "%)")) + 
+	ylab(paste0("PC4 (", signif(pve$pve[4], 3), "%)"))
+
+ggsave("1000g/pca4_colour.png", dpi = 300, pca_plot)
+
+## PCA with K
+adxmiture_clusters <- read_tsv( "outputs/admix_clusters.tsv")
+
+pca <- pca %>%
+	left_join(
+		adxmiture_clusters %>%
+			rename("Population2" = "Cluster", "sampleid" = Sample)
+	) %>%
+	mutate(Population = ifelse(Population == "Unknown", Population2, Population))
+
+pca_plot <- ggplot(data = pca, aes(PC1, PC2, colour = Population), size = 1.5) +
+	geom_point(data = pca %>% filter(grepl("K", Population)), aes(PC1, PC2, colour = Population), size = 1.5) +
+	geom_point(data = pca %>% filter(!grepl("K", Population)), aes(PC1, PC2, colour = Population), size = 1.5) +
+	#scale_colour_viridis_d() +
+	coord_equal() + 
+	theme_light() + 
+	xlab(paste0("PC1 (", signif(pve$pve[1], 3), "%)")) + 
+	ylab(paste0("PC2 (", signif(pve$pve[2], 3), "%)"))
+
+ggsave("1000g/pca_colour_k.png", dpi = 300, pca_plot)
+
+pca_plot <- ggplot() +
+	geom_point(data = pca %>% filter(grepl("K", Population)), aes(PC1, PC3, colour = Population), size = 1.5) +
+	geom_point(data = pca %>% filter(!grepl("K", Population)), aes(PC1, PC3, colour = Population), size = 1.5) +
+	#scale_colour_viridis_d() +
+	coord_equal() + 
+	theme_light() + 
+	xlab(paste0("PC1 (", signif(pve$pve[1], 3), "%)")) + 
+	ylab(paste0("PC3 (", signif(pve$pve[3], 3), "%)"))
+
+ggsave("1000g/pca3_colour_k.png", dpi = 300, pca_plot)
+
+pca_plot <- ggplot() +
+	geom_point(data = pca %>% filter(grepl("K", Population)), aes(PC1, PC4, colour = Population), size = 1.5) +
+	geom_point(data = pca %>% filter(!grepl("K", Population)), aes(PC1, PC4, colour = Population), size = 1.5) +
+	#scale_colour_viridis_d() +
+	coord_equal() + 
+	theme_light() + 
+	xlab(paste0("PC1 (", signif(pve$pve[1], 3), "%)")) + 
+	ylab(paste0("PC4 (", signif(pve$pve[4], 3), "%)"))
+
+ggsave("1000g/pca4_colour_k.png", dpi = 300, pca_plot)
+```
+
+# Imputation with 1000 genomes
+
+
+## Phase data
+
+### Filter with PLINK & convert back to VCF
+
+Missingness across both sample and SNP
+HW across all
+MAF 1
+
+bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/1000G_VCFs/combined.vcf.gz | grep '#CHROM' | tail -n 1 | tr '\t' '\n' | tail -n+10 | awk '{print $1 "\t" $1}' > 1000g_sample_order.txt
+
+for CHR in {2..22}; do
+	sed "s/chr1/chr${CHR}/g" plink_filtering_chr1.pbs > plink_filtering_chr${CHR}.pbs
+done
+
+```{R,eval=F}
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N plink_filtering_1000g
+#PBS -j oe
+#PBS -m ae
+#PBS -l walltime=24:00:00,mem=80GB,ncpus=10,jobfs=5GB
+#PBS -l storage=gdata/pq84+scratch/pq84
+#PBS -M jacob.westaway@menzies.edu.au
+
+echo "---------------------------------------"
+echo "PBS: Job identifier is $PBS_JOBID"
+echo "PBS: Job name is $PBS_JOBNAME"
+
+echo "---------------------------------------"
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/
+
+module load bcftools/1.12
+module load java/jdk-8.40 
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+
+mkdir -p imputation/1000g/chr1
+
+plink --vcf /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/1000G_VCFs/CCDG_14151_B01_GRM_WGS_2020-08-05_chr1.filtered.shapeit2-duohmm-phased.vcf.gz \
+  --autosome \
+  --keep-allele-order \
+  --vcf-idspace-to _ \
+  --double-id \
+  --allow-extra-chr 0 \
+  --make-bed \
+  --indiv-sort file 1000g_sample_order.txt \
+  --vcf-half-call h \
+  --out imputation/1000g/chr1/hg
+
+echo "Generated plink files"
+cd imputation/1000g/chr1
+plink --bfile hg --recode --set-hh-missing --out cleaned
+plink --file cleaned --geno 0.05 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --file cleaned --mind 0.05 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --bfile cleaned --hwe 1e-6 --make-bed --out hw
+plink --bfile hw --recode --out hw
+plink --file hw --maf 0.01 --make-bed --out hw_maf
+plink --bfile hw_maf --recode --out hw_maf
+plink --bfile hw_maf --recode vcf --out 1000g_qc
+
+echo "Filtered plink files"
+bcftools +fill-tags 1000g_qc.vcf -o 1000g_qc.vcf.gz -- -t AC,AF,AN
+bcftools index 1000g_qc.vcf.gz
+
+echo "Filled tags and indexed chr1 vcf"
+```
+
+
+### Imputation 
+
+for CHR in {2..22}; do
+  sed "s/chr1/chr${CHR}/g" impute_chr1.pbs > impute_chr${CHR}.pbs
+done
+
+```{R,eval=F}
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N impute_chr1_1000g
+#PBS -j oe
+#PBS -m ae
+#PBS -l walltime=24:00:00,mem=80GB,ncpus=10,jobfs=5GB
+#PBS -l storage=gdata/pq84+scratch/pq84
+#PBS -M jacob.westaway@menzies.edu.au
+
+echo "---------------------------------------"
+echo "PBS: Job identifier is $PBS_JOBID"
+echo "PBS: Job name is $PBS_JOBNAME"
+
+echo "---------------------------------------"
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/imputation/1000g
+export PATH=/g/data/pq84/bin/minimac4-4.1.6-Linux-x86_64/bin/:$PATH
+module load bcftools/1.12
+
+minimac4 --threads 10 --compress-reference 1000g_phasing/phased_chr1.bcf > 1000g_imputed/ref_panel_chr1.msav
+minimac4 --threads 10 --output-format vcf.gz 1000g_imputed/ref_panel_chr1.msav axiom_phasing/phased_chr1.bcf > 1000g_imputed/imputed_chr1.vcf.gz
+
+echo "Finsihed imputing chr1"
+```
+
+
+### Use Dosage Converter to generate PLINK files 
+
+https://genome.sph.umich.edu/wiki/DosageConvertor
+
+```{R,eval=F}
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N dosage_converter_1000g
+#PBS -j oe
+#PBS -m ae
+#PBS -l walltime=24:00:00,mem=80GB,ncpus=10,jobfs=5GB
+#PBS -l storage=gdata/pq84+scratch/pq84
+#PBS -M jacob.westaway@menzies.edu.au
+
+echo "---------------------------------------"
+echo "PBS: Job identifier is $PBS_JOBID"
+echo "PBS: Job name is $PBS_JOBNAME"
+
+echo "---------------------------------------"
+module load bcftools/1.12
+DosageConvertor="/g/data/pq84/bin/minimac4-4.1.6-Linux-x86_64/bin/DosageConvertor/release-build/DosageConvertor"
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/imputation/1000g
+
+bcftools concat 1000g_imputed/imputed_chr*.vcf.gz -o 1000g_imputed_combined.vcf.gz
+bcftools index 1000g_imputed_combined.vcf.gz
+
+$DosageConvertor \
+	--vcfDose 1000g_imputed_combined.vcf.gz \
+	--prefix imputed_1000g \
+	--type plink  \
+	--format 1
+
+echo "Finished conversion"
+```
+
+
+# GWAS with fastLMM - severity
+
+### Generate PLINK bed file from dosage files
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/imputation/1000g
+plink2 --import-dosage imputed_1000g.plink.dosage.gz --fam imputed_1000g.plink.fam --map imputed_1000g.plink.map --make-bed --out 1000g_gwas/hg
+```
+
+
+############################################### WIP
+
+
+
+## Merge original PLINK data (non-imputed) with imputed data
+
+### Convert axiom IDs to rsIDs for the axiom data & exclude duplicate probes (156)
+
+```{R,eval=F}
+# Load tidyverse for convenient filtering and writing
+library(tidyverse)
+
+# Read in annotation file, skipping metadata lines
+anno <- read_csv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv", skip = 20)
+
+# Filter to rows with both Axiom ID and rsID
+valid_map <- anno %>%
+	filter(grepl("^AX-", `Probe Set ID`)) %>%
+	transmute(
+		Probe.Set.ID = `Probe Set ID`,
+		dbsnp = na_if(`dbSNP RS ID`, "---"),
+		extended = na_if(`Extended RSID`, "---"),
+		cust = na_if(cust_rsid, "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(Probe.Set.ID, rsid_final) 
+
+# De-duplicate rsIDs by appending _2, _3, etc.
+valid_map_2 <- valid_map %>%
+	group_by(rsid_final) %>%
+	mutate(
+		dup_count = n(),
+		rsid_final = if_else(
+		dup_count == 1,
+		rsid_final,
+		paste0(rsid_final, "_", row_number())
+		)
+	) %>%
+	ungroup() %>%
+	mutate(rsid_final = str_remove(rsid_final, "_1")) %>%
+	select(Probe.Set.ID, rsid_final)
+
+# Write mapping file for PLINK --update-name
+write_tsv(valid_map_2, "axiom_to_rsid.map", col_names = FALSE)
+```
+
+```{bash,eval=F}
+axiom_prefix="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/fastLMM/geno_5/hw"
+
+cut -f2 ${axiom_prefix}.bim | sort | uniq -d > duplicate_snps.txt
+
+plink --bfile ${axiom_prefix} \
+	--exclude duplicate_snps.txt \
+	--make-bed \
+	--out 1000g_gwas/axiom_nodup
+
+plink --bfile 1000g_gwas/axiom_nodup \
+	  --update-name axiom_to_rsid.map \
+	  --make-bed \
+	  --out 1000g_gwas/axiom_with_rsid
+```
+
+
+### Filter imputed data to exlcude SNPs in the original data (by rsID and position [some imputed SNPs have the same position as axiom SNPs but different IDs])
+
+```{bash,eval=F}
+cut -f2 1000g_gwas/axiom_with_rsid.bim > 1000g_gwas/axiom_snps.txt
+
+plink --bfile 1000g_gwas/hg \
+	--exclude 1000g_gwas/axiom_snps.txt \
+	--make-bed \
+	--out 1000g_gwas/hg_unique
+```
+
+```{R,eval=F}
+library(tidyverse)
+
+# Read Axiom BIM (CHR, SNP, CM, POS, A1, A2)
+axiom_bim <- read_table2("1000g_gwas/axiom_with_rsid.bim",
+	col_names = c("CHR", "SNP", "CM", "POS", "A1", "A2"))
+
+# Read imputed BIM (we use hg_unique here)
+imputed_bim <- read_table2("1000g_gwas/hg_unique.bim",
+	col_names = c("CHR", "SNP", "CM", "POS", "A1", "A2"))
+
+# Join on CHR and POS to find overlaps
+overlapping_nonrs <- imputed_bim %>%
+	inner_join(axiom_bim %>% select(CHR, POS), by = c("CHR", "POS"))
+
+# Write SNP IDs to exclude
+write_lines(overlapping_nonrs$SNP, "1000g_gwas/snp_ids_to_exclude_by_position.txt")
+```
+
+```{bash,eval=F}
+plink --bfile 1000g_gwas/hg_unique \
+	--exclude 1000g_gwas/snp_ids_to_exclude_by_position.txt \
+	--snps-only just-acgt \
+	--make-bed \
+	--out 1000g_gwas/hg_unique_filtered
+```
+
+#### Clean Sample IDs - duplicated in sgvp data for some reason
+
+```{R,eval=F}
+# Load tidyverse
+library(tidyverse)
+
+# Read .fam file
+fam <- read_table("1000g_gwas/hg_unique_filtered.fam", col_names = FALSE)
+
+# Fix duplicated FID/IID (split on `_` and keep the first half)
+fam <- fam %>%
+	mutate(
+		X1 = str_replace(X1, "(CEL).*", "\\1"),  # remove everything after CEL, but keep CEL
+		X2 = X1  # Set IID = FID again
+	)
+
+# Write back the cleaned .fam file
+write.table(fam, "1000g_gwas/hg_unique_filtered_clean.fam", quote = FALSE,
+			row.names = FALSE, col.names = FALSE)
+```
+
+### Merge the PLINK datasets
+**Make sure sample orders line up!**
+
+```{bash,eval=F}
+# Overwrite original .fam file
+mv 1000g_gwas/hg_unique_filtered_clean.fam 1000g_gwas/hg_unique_filtered.fam
+
+# Are the sample IDs in the same order?
+cut -d' ' -f2 1000g_gwas/hg_unique_filtered.fam > ids_hg_ordered.txt
+cut -d' ' -f2 1000g_gwas/axiom_with_rsid.fam > ids_axiom_ordered.txt
+
+diff ids_hg_ordered.txt ids_axiom_ordered.txt
+
+# Exclude multiallelic SNPs and indels
+plink --bfile 1000g_gwas/axiom_with_rsid \
+	--exclude 1000g_gwas/combined_axiom_plus_imputed-merge.missnp \
+	--snps-only just-acgt \
+	--make-bed \
+	--out 1000g_gwas/axiom_with_rsid_clean
+
+# Create merge list file
+echo "1000g_gwas/hg_unique_filtered" > merge_list.txt
+
+# Merge
+plink --bfile 1000g_gwas/axiom_with_rsid_clean \
+	--merge-list merge_list.txt \
+	--make-bed \
+	--out 1000g_gwas/combined_axiom_plus_imputed
+```
+
+```{R,eval=F}
+library(tidyverse)
+
+# Read merged .bim file
+bim <- read_table2("1000g_gwas/combined_axiom_plus_imputed.bim",
+	col_names = c("CHR", "SNP", "CM", "POS", "A1", "A2"))
+
+# Find positions with duplicates
+duplicate_positions <- bim %>%
+	count(CHR, POS) %>%
+	filter(n > 1)
+
+# Join to get all variants at those positions
+dupe_variants <- bim %>%
+	semi_join(duplicate_positions, by = c("CHR", "POS"))
+
+# For each duplicated position, keep the first variant, remove the rest
+snps_to_exclude <- dupe_variants %>%
+	group_by(CHR, POS) %>%
+	slice(-1) %>%  # drop all but first
+	ungroup() %>%
+	pull(SNP)
+
+# Write to file
+write_lines(snps_to_exclude, "1000g_gwas/snp_ids_to_exclude_by_position_postmerge.txt")
+```
+
+```{bash,eval=F}
+plink --bfile 1000g_gwas/combined_axiom_plus_imputed \
+	--exclude 1000g_gwas/snp_ids_to_exclude_by_position_postmerge.txt \
+	--make-bed \
+	--out 1000g_gwas/combined_axiom_plus_imputed_clean
+```
+
+
+### Apply filters for missingess, HW, MAF, and LD
+### Generate data for different MAF thresholds
+
+ - first recode creates the intial .map and .ped files
+ - recode generates new .ped and .map files
+ - --make-bed generates .bed, .bim and .fam files
+ - -mind filters per sample (missingness)
+ - -geno filters per variant (missingness)
+
+**FILTERED:**
+ - exclude variants with > 20% missing alleles
+ - exclude variants with minor allele frequencies < 5%
+ - exclude samples with > 5% missing alleles
+
+Values selected based on the distrbutions plotted previously.
+
+MAF (=Minor Allele Frequency) = P(geno=1, Aa)x0.5 + P(geno=2, aa)
+
+**Testing HW**
+plink --bfile hg --hwe 1e-6 --make-bed --out hg_hw
+plink --bfile hg --hwe 1e-4 --make-bed --out hg_hw_2
+
+Remove 2K (1e-6) and 6K (1e-4) variants
+
+```{bash,eval=F}
+cd 1000g_gwas 
+
+plink --bfile combined_axiom_plus_imputed_clean --recode --set-hh-missing --out cleaned
+plink --file cleaned --geno 0.2 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --file cleaned --mind 0.2 --make-bed --out cleaned
+plink --bfile cleaned --recode --out cleaned
+plink --bfile cleaned --hwe 1e-6 --make-bed --out hw
+plink --bfile hw --recode --out hw
+plink --file hw --maf 0.05 --make-bed --out hw_maf
+plink --bfile hw_maf --recode --out hw_maf
+plink --file hw_maf --indep-pairwise 50 5 0.5 --out hw_maf_ld
+plink --bfile hw_maf --recode --make-bed --exclude hw_maf_ld.prune.out --out hw_maf_ld
+```
+
+```{bash,eval=F}
+mkdir maf_03
+
+plink --file combined_axiom_plus_imputed_clean --maf 0.03 --make-bed --out maf_03/hw_maf
+plink --bfile maf_03/hw_maf --recode --out maf_03/hw_maf
+plink --file maf_03/hw_maf --indep-pairwise 50 5 0.5 --out maf_03/hw_maf_ld
+plink --bfile maf_03/hw_maf --recode --make-bed --exclude hw_maf_ld.prune.out --out maf_03/hw_maf_ld
+```
+
+```{bash,eval=F}
+mkdir maf_01
+
+plink --file combined_axiom_plus_imputed_clean --maf 0.01 --make-bed --out maf_01/hw_maf
+plink --bfile maf_01/hw_maf --recode --out maf_01/hw_maf
+plink --file maf_01/hw_maf --indep-pairwise 50 5 0.5 --out maf_01/hw_maf_ld
+plink --bfile maf_01/hw_maf --recode --make-bed --exclude hw_maf_ld.prune.out --out maf_01/hw_maf_ld
+```
+
+### Set up metadata for analyses
+### Repeat below for different MAF thresholds
+
+```{R,eval=F}
+# Packages
+library(tidyverse)
+
+gwas_metadata <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv")
+
+# Basic model
+meta_combined <- read.table("hw_maf.fam", sep =" ") %>% 
+	mutate(Sample = str_remove(V1, ".*WES")) %>% 
+	mutate(Sample = str_remove(Sample, ".CEL")) %>%
+	mutate(Sample = str_remove(Sample, ".*_")) %>% 
+	left_join(gwas_metadata) 
+	
+
+Plink_fam <- meta_combined %>%
+	select(-Sample) %>%
+	select(1:5, sevemal) %>%
+	mutate(sevemal = ifelse(grepl("Control", sevemal), 1, 
+		ifelse(grepl("Um", sevemal), 2, 
+		ifelse(grepl("Sm", sevemal), 3, 0))))
+
+# updated fam file
+write.table(Plink_fam, "hw_maf.fam", quote = FALSE, sep = " ", col.names = FALSE, row.names = FALSE)
+
+# samples to exclude
+Plink_fam %>% 
+	mutate(sevemal = as.numeric(as.character(sevemal))) %>% 
+	filter(is.na(sevemal) | sevemal == 1) %>% 
+	unique() %>%
+	write_tsv("samples_to_exclude.tsv", col_names=F)
+
+# Covariate models
+## metadata - covariates
+meta_combined %>%
+	select(-Sample) %>%
+	mutate(parasitemia = ifelse(grepl("Control", case), 0, parasitemia)) %>%
+	na.omit() %>%
+	mutate(sevemal = ifelse(grepl("Control", sevemal), 1, 
+		ifelse(grepl("Um", sevemal), 2, 
+		ifelse(grepl("Sm", sevemal), 3, 0)))) %>% 
+	#mutate(sex = ifelse(grepl("em", sex), 1, 2)) 
+	mutate(sex = case_when(
+		sex %in% c("F", "Female", "female") ~ 1,  # PLINK: 1 = male, 2 = female (so you might want to reverse this)
+		sex %in% c("M", "Male", "male") ~ 2,
+		TRUE ~ NA_real_
+	)) %>%
+	select(V1, V2, age, sex) %>% 
+	write_tsv("multi_column_covar.fam", col_names = F)
+
+## samples to exclude 
+meta_combined %>%
+	select(-Sample) %>%
+	mutate(parasitemia = ifelse(grepl("Control", case), 0, parasitemia)) %>%
+	filter(if_any(everything(), is.na) | sevemal == "Control") %>% 
+	write_tsv("samples_to_exclude_covar.tsv", col_names = F)
+
+# Alpha globin subset
+## metadata - covariates
+hba_data <- meta_combined %>% 
+	left_join(
+		read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata_hba.tsv") %>%
+			select(Sample, hba37)
+	) %>% 
+	mutate(parasitemia = ifelse(grepl("Control", case), 0, parasitemia)) %>%
+	filter(!is.na(hba37)) %>% 
+	select(V1, V2, age, sex, hba37)  %>% # removed parasitemia
+	mutate(sex = case_when(
+		sex %in% c("F", "Female", "female") ~ 1,  # PLINK: 1 = male, 2 = female (so you might want to reverse this)
+		sex %in% c("M", "Male", "male") ~ 2,
+		TRUE ~ NA_real_
+	))
+
+## samples to exclude
+hba_exclude <- meta_combined %>% 
+	left_join(
+		read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata_hba.tsv") %>%
+			select(Sample, hba37)
+	) %>% 
+	mutate(parasitemia = ifelse(grepl("Control", case), 0, parasitemia)) %>% 
+	filter(if_any(everything(), is.na) | sevemal == "Control") 
+
+hba_exclude %>%
+	write_tsv("samples_to_exclude_covar_hba_subset.tsv", col_names = F)
+
+hba_data %>%
+	filter(!V1 %in% hba_exclude$V1) %>% 
+	write_tsv("multi_column_covar_hba_subset.fam", col_names = F)
+```
+
+### Generate recoded data for fastLMM input
+
+```{bash,eval=F}
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude.tsv --out fastLMM
+plink --file fastLMM --indep-pairwise 50 5 0.5 --out fastLMM_ld
+plink --bfile fastLMM --recode --make-bed --exclude fastLMM_ld.prune.out --out fastLMM_ld
+cat fastLMM.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_clean.fam
+
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude_covar.tsv --out fastLMM_covar
+plink --file fastLMM_covar --indep-pairwise 50 5 0.5 --out fastLMM_covar_ld
+plink --bfile fastLMM_covar --recode --make-bed --exclude fastLMM_covar_ld.prune.out --out fastLMM_covar_ld
+cat fastLMM_covar.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_covar_clean.fam
+
+plink --bfile hw_maf --recode --make-bed --remove samples_to_exclude_covar_hba_subset.tsv --out fastLMM_hba
+plink --file fastLMM_hba --indep-pairwise 50 5 0.5 --out fastLMM_hba_ld
+plink --bfile fastLMM_hba --recode --make-bed --exclude fastLMM_hba_ld.prune.out --out fastLMM_hba_ld
+cat fastLMM_hba.fam | awk '{print $1 "\t" $2 "\t" $6}' > fastLMM_hba_clean.fam
+
+python3 /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/fastlmm_hg_updated.py 
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_hg_updated.R
+
+rm -f fast*
+```
+
+# Annotation
+
+## Get gene annotations from annotated VCF
+
+```{bash,eval=F}
+awk '{print $4}' sig_snps_testing_K0_ld.txt | sed -e 's/"//g' > grep_patterns.txt
+bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sig_snps_testing_K0_ld_annotation.txt
+
+awk '{print $4}' sug_snps_testing_K0_ld.txt | sed -e 's/"//g' > grep_patterns.txt
+bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sug_snps_testing_K0_ld_annotation.txt
+```
+
+## Annotate imputed SNPs (no annotation from our Axiom data)
+
+How many are not annotated?
+
+```{R,eval=F}
+library(tidyverse)
+
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+
+# Read in fastLMM results
+gwas_results <- read_tsv("sig_snps_testing_K0_ld_covar.txt", col_names = FALSE) %>%
+	select(rsID = X4, Chr = X5, Pos = X7, PValue = X8, SnpWeight = X9, SnpWeightSE = X10, EffectSize = X11) %>%
+	add_column(Threshold = "sig") %>%
+	rbind(
+		read_tsv("sug_snps_testing_K0_ld_covar.txt", col_names = FALSE, skip = 11) %>%
+			select(rsID = X4, Chr = X5, Pos = X7, PValue = X8, SnpWeight = X9, SnpWeightSE = X10, EffectSize = X11) %>%
+			add_column(Threshold = "sug")
+	)
+
+# Read in annotations
+axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+	mutate(
+		dbsnp = na_if(`dbSNP RS ID`, "---"),
+		extended = na_if(`Extended RSID`, "---"),
+		cust = na_if(`cust_rsid`, "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(rsid_final, .keep_all = TRUE)
+
+# Join datasets
+gwas_results_annotated <- gwas_results %>%
+	left_join(
+		axiom_anno_df,
+		by = c("rsID" = "rsid_final")
+	) %>%
+	arrange(Chr, Pos)
+
+write_tsv(gwas_results_annotated, "full_annotation_covar.tsv")
+
+# What is not annotated?
+
+
+# Identify imputed vs non-imputed SNPs
+lead_snp_df <- gwas_results_annotated %>%
+	mutate(
+		is_imputed = !str_detect(rsID, "^rs")
+	)
+
+# Separate imputed and non-imputed
+imputed_snps <- lead_snp_df %>% 
+	filter(is_imputed)
+non_imputed_snps <- lead_snp_df %>% 
+	filter(!is_imputed) %>% 
+	select(Chr, Pos)
+
+# Check for lead SNP within ±1000 bp
+lead_status <- imputed_snps %>%
+	rowwise() %>%
+	mutate(
+		lead_snp = if_else(
+		any(
+			abs(non_imputed_snps$Pos - Pos) <= 50000 &
+			non_imputed_snps$Chr == Chr
+		),
+		"Yes", "No"
+		)
+	) %>%
+	ungroup() %>%
+	select(rsID, lead_snp)
+
+# Merge back to original dataframe
+lead_snp_df <- lead_snp_df %>%
+  left_join(lead_status, by = "rsID") %>%
+  mutate(
+    lead_snp = if_else(is.na(lead_snp), "Yes", lead_snp)  # rsID SNPs get "Yes" by default
+  )
+
+lead_snp_df %>%
+	relocate(lead_snp, is_imputed) %>%
+	write_tsv("full_annotation_covar.tsv")
+
+lead_snp_df %>% 
+	filter(is_imputed & lead_snp == "No") %>%
+	select(rsID, Chr, Pos, PValue, SnpWeight, SnpWeightSE, EffectSize, Threshold) %>%
+	write_tsv("imputed_snps_no_lead_covar.tsv")
+
+lead_snp_df %>%
+  filter(is_imputed & lead_snp == "No") %>%
+  select(rsID, Chr, Pos, PValue, SnpWeight, SnpWeightSE, EffectSize, Threshold) %>%
+  arrange(Chr, Pos) %>%
+  mutate(new_signal = c(TRUE, diff(Pos) > 50000 | diff(Chr) != 0),
+         signal_id = cumsum(new_signal)) %>%
+  select(-new_signal) %>%
+  write_tsv("imputed_snps_no_lead_covar.tsv")
+```
+
+# Post-hoc exploration
+
+## Overlap and discordance between basic and covariate models
+
+```{R,eval=F}
+library(tidyverse)
+
+column_names <- read_tsv("testing_K0_ld.tsv", col_names = FALSE, n_max = 1) %>% 
+	add_column(to_drop = NA) %>%
+	relocate(to_drop) %>%
+	unlist() %>% 
+	as.character()
+
+simple <- read_tsv("sug_snps_testing_K0_ld.txt", col_names = column_names) 
+covar <- read_tsv("sug_snps_testing_K0_ld_covar.txt", col_names = column_names)
+
+# Bind both datasets and count occurrences of each SNP-Chr-Pos combination
+discordant_snps <- bind_rows(
+	simple %>% mutate(source = "simple"),
+	covar %>% mutate(source = "covar")
+	) %>%
+	group_by(SNP, Chr, ChrPos) %>%
+	summarise(n_sources = n_distinct(source), .groups = "drop") %>%
+	filter(n_sources == 1) %>%
+	left_join(bind_rows(
+		simple %>% mutate(source = "simple"),
+		covar %>% mutate(source = "covar")
+	), by = c("SNP", "Chr", "ChrPos"))
+
+# Inner join on SNP, Chr, and ChrPos to get overlapping SNPs
+overlapping_snps <- inner_join(
+	simple %>% select(SNP, Chr, ChrPos),
+	covar %>% select(SNP, Chr, ChrPos),
+	by = c("SNP", "Chr", "ChrPos")
+	)
+
+# Annotate discordant SNPs
+
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+
+# Read in annotations
+axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+	mutate(
+		dbsnp = na_if(`dbSNP RS ID`, "---"),
+		extended = na_if(`Extended RSID`, "---"),
+		cust = na_if(`cust_rsid`, "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(rsid_final, .keep_all = TRUE)
+
+# Join datasets
+discordant_snps_annotated <- discordant_snps %>%
+	left_join(
+		axiom_anno_df,
+		by = c("SNP" = "rsid_final")
+	) %>%
+	arrange(Chr, ChrPos) %>%
+	select(SNP, Chr, ChrPos, source, PValue, 'Associated Gene')
+
+write_tsv(discordant_snps_annotated, "discordant_snps_annotated.tsv")
+
+# For univaraite hits, check for associations between univariate hits and covariates
+```
+
+## Potential sex specific marker - rs4868136
+
+samples_to_exclude_covar.tsv
+
+```{bash,eval=F}
+plink --bfile fastLMM \
+    --snp rs4868136 \
+    --recode A \
+    --out rs4868136_dosage
+
+plink --bfile fastLMM \
+    --snp rs504485 \
+    --recode A \
+    --out rs504485_dosage
+
+```
+
+```{R,eval=F}
+library(tidyverse)
+
+dosage_df <- read.table("rs4868136_dosage.raw", header = TRUE) %>% 
+	select(FID, rs4868136_G)
+
+dosage_df <- read_tsv("multi_column_covar.fam", col_names = FALSE) %>% # Get Sex
+	select(FID = X1, Age = X3, Sex = X4) %>% # Female = 1
+	mutate(Sex = ifelse(Sex == 1, "F", "M")) %>%
+	left_join(
+		read_tsv("fastLMM_covar_clean.fam", col_names = FALSE) %>% # Get Severity
+			select(FID = X1, Severity = X3) %>% # Um = 2, Sm = 3
+			mutate(Severity = ifelse(Severity == 2, "Um", "Sm"))
+	) %>%
+	left_join(dosage_df, by = "FID") # Get Dosage
+	na.omit()
+
+dosage_df %>% group_by(Severity, Sex, rs4868136_G) %>% summarise(n())
+
+
+dosage_df %>%
+  group_by(Sex, Severity) %>%
+  summarise(
+    n = n(),
+    mean_dosage = mean(rs4868136_G, na.rm = TRUE),
+    sd_dosage = sd(rs4868136_G, na.rm = TRUE),
+    median_dosage = median(rs4868136_G, na.rm = TRUE),
+    .groups = "drop"
+  ) %>% 
+  na.omit()
+```
+
+> dosage_df %>%
++   group_by(Sex, Severity) %>%
++   summarise(
++     n = n(),
++     mean_dosage = mean(rs4868136_G, na.rm = TRUE),
++     sd_dosage = sd(rs4868136_G, na.rm = TRUE),
++     median_dosage = median(rs4868136_G, na.rm = TRUE),
++     .groups = "drop"
++   ) %>% 
++   na.omit()
+# A tibble: 4 x 6
+  Sex   Severity     n mean_dosage sd_dosage median_dosage
+  <chr> <chr>    <int>       <dbl>     <dbl>         <dbl>
+1 F     Sm          24       1.12      0.680             1
+2 F     Um         249       0.835     0.757             1
+3 M     Sm         103       1.17      0.720             1
+4 M     Um        1102       0.882     0.724             1
+
+> dosage_df %>%
++   group_by(Sex, Severity) %>%
++   summarise(
++     n = n(),
++     mean_dosage = mean(rs504485_A, na.rm = TRUE),
++     sd_dosage = sd(rs504485_A, na.rm = TRUE),
++     median_dosage = median(rs504485_A, na.rm = TRUE),
++     .groups = "drop"
++   ) %>% 
++   na.omit()
+# A tibble: 4 x 6
+  Sex   Severity     n mean_dosage sd_dosage median_dosage
+  <chr> <chr>    <int>       <dbl>     <dbl>         <dbl>
+1 F     Sm          24       0.917     0.717             1
+2 F     Um         249       0.695     0.698             1
+3 M     Sm         103       0.942     0.712             1
+4 M     Um        1102       0.672     0.676             1
+
+
+## Compare MAF5 and MAF1 - what comes up in MAF1 but not MAF5?
+
+```{R,eval=F}
+library(tidyverse)
+
+column_names <- read_tsv("testing_K0_ld.tsv", col_names = FALSE, n_max = 1) %>% 
+	add_column(to_drop = NA) %>%
+	relocate(to_drop) %>%
+	unlist() %>% 
+	as.character()
+
+maf5 <- read_tsv("sug_snps_testing_K0_ld_covar.txt", col_names = column_names) %>%
+	add_column(source = "maf5")
+maf1 <- read_tsv("maf_01/sug_snps_testing_K0_ld_covar.txt", col_names = column_names) %>%
+	add_column(source = "maf1")
+maf3 <- read_tsv("maf_03/sug_snps_testing_K0_ld_covar.txt", col_names = column_names) %>%
+	add_column(source = "maf3")
+
+low_maf <- maf1 %>%
+	rbind(maf3) %>%
+	unique() %>%
+	anti_join(maf5, by = c("SNP", "Chr", "ChrPos"))
+
+# Annotate discordant SNPs
+
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+
+# Read in annotations
+axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+	mutate(
+		dbsnp = na_if(`dbSNP RS ID`, "---"),
+		extended = na_if(`Extended RSID`, "---"),
+		cust = na_if(`cust_rsid`, "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(rsid_final, .keep_all = TRUE)
+
+# Join datasets
+low_maf_annotated <- low_maf %>%
+	left_join(
+		axiom_anno_df,
+		by = c("SNP" = "rsid_final")
+	) %>%
+	arrange(Chr, ChrPos) %>%
+	select(SNP, Chr, ChrPos, source, PValue, 'Associated Gene', module)
+
+write_tsv(low_maf_annotated, "low_maf_snps_annotated.tsv")
+```
+
+/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv
+
+
+
+# Targeted analysis
+
+## rsIDs of interest
+
+```{R,eval=F}
+library(tidyverse)
+
+# Annotate discordant SNPs
+
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+
+# Read in annotations
+axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+	mutate(
+		dbsnp = na_if(`dbSNP RS ID`, "---"),
+		extended = na_if(`Extended RSID`, "---"),
+		cust = na_if(`cust_rsid`, "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(rsid_final, .keep_all = TRUE)
+
+target_genes <- axiom_anno_df %>%
+	select(rsid_final, `Associated Gene`) %>%
+	filter(grepl("Duffy", `Associated Gene`) | # Duffy
+		grepl("ACKR1", `Associated Gene`) | # DARC - Duffy Antigen Receptor for Chemokines
+		grepl("HBB", `Associated Gene`) | # HBB / Sickle Cell 
+		grepl("HBA", `Associated Gene`) | # HBA / Alpha-thalassaemia
+		grepl("SLC4A1", `Associated Gene`) | # SAO / Southeast Asian Ovalocytosis
+		grepl("G6PD", `Associated Gene`)) # G6PD Deficiency
+
+target_genes_clean <- target_genes %>%
+	mutate(
+		gene_match = str_extract(`Associated Gene`, "\\b(HBB|HBA1|HBA2|ACKR1|G6PD|SLC4A1)\\b")
+	) %>%
+	filter(!is.na(gene_match)) 
+
+# Match rsIDs to annotation table
+host_hits <- read_tsv("maf_01/testing_K0_ld_covar.tsv") %>%
+	inner_join(target_genes_clean, by = c("SNP" = "rsid_final")) 
+
+host_hits %>%
+	count(gene_match) %>%
+	arrange(desc(n))
+
+
+
+bim <- read.table("maf_01/hw_maf.bim", header = FALSE)
+colnames(bim) <- c("CHR", "SNP", "CM", "BP", "A1", "A2")
+
+bim %>%
+  filter(SNP %in% c("rs1050828", "rs137852328", "rs1050829"))
+
+axiom_anno_df %>%
+  filter(`dbSNP RS ID` == "rs1050828") %>%
+  select(`Probe Set ID`, `cust_rsid`, `Extended RSID`, `dbSNP RS ID`, rsid_final)
+  
+```
+
+
+
+
+
+# P value in covariate model
+
+
+# Dosage breakdown across severity and parasitemia
+
+samples_to_exclude_covar.tsv
+
+```{bash,eval=F}
+plink --bfile fastLMM \
+    --snp rs4868136 \
+    --recode A \
+    --out rs4868136_dosage
+
+plink --bfile fastLMM \
+    --snp rs504485 \
+    --recode A \
+    --out rs504485_dosage
+```
+
+```{R,eval=F}
+library(tidyverse)
+
+# Annotate discordant SNPs
+
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+
+# Read in annotations
+axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+	mutate(
+		dbsnp = na_if(`dbSNP RS ID`, "---"),
+		extended = na_if(`Extended RSID`, "---"),
+		cust = na_if(`cust_rsid`, "---"),
+		rsid_final = coalesce(dbsnp, extended, cust)
+	) %>%
+	filter(!is.na(rsid_final)) %>%
+	distinct(rsid_final, .keep_all = TRUE)
+
+# Join datasets
+low_maf_annotated <- low_maf %>%
+	left_join(
+		axiom_anno_df,
+		by = c("SNP" = "rsid_final")
+	) %>%
+	arrange(Chr, ChrPos) %>%
+	select(SNP, Chr, ChrPos, source, PValue, 'Associated Gene', module)
+
+dosage_df <- read.table("rs4868136_dosage.raw", header = TRUE) %>% 
+	select(FID, rs4868136_G)
+
+dosage_df <- read_tsv("multi_column_covar.fam", col_names = FALSE) %>% # Get Sex
+	select(FID = X1, Age = X3, Sex = X4) %>% # Female = 1
+	mutate(Sex = ifelse(Sex == 1, "F", "M")) %>%
+	left_join(
+		read_tsv("fastLMM_covar_clean.fam", col_names = FALSE) %>% # Get Severity
+			select(FID = X1, Severity = X3) %>% # Um = 2, Sm = 3
+			mutate(Severity = ifelse(Severity == 2, "Um", "Sm"))
+	) %>%
+	left_join(dosage_df, by = "FID") # Get Dosage
+	na.omit()
+
+dosage_df %>% group_by(Severity, Sex, rs4868136_G) %>% summarise(n())
+
+
+dosage_df %>%
+  group_by(Sex, Severity) %>%
+  summarise(
+    n = n(),
+    mean_dosage = mean(rs4868136_G, na.rm = TRUE),
+    sd_dosage = sd(rs4868136_G, na.rm = TRUE),
+    median_dosage = median(rs4868136_G, na.rm = TRUE),
+    .groups = "drop"
+  ) %>% 
+  na.omit()
+```

@@ -1,0 +1,82 @@
+# =====================================================================
+#  DATA / METADATA — never commit. This repo is CODE ONLY.
+#  Genotype, phenotype, expression and structural DATA are deposited
+#  separately (see Data Availability statement in the manuscript).
+# =====================================================================
+
+# Tabular / genomic data
+*.tsv
+*.csv
+*.txt
+*.xlsx
+*.xls
+*.rds
+*.RData
+*.rda
+*.feather
+*.parquet
+*.h5
+*.hdf5
+
+# Variant / alignment / PLINK
+*.vcf
+*.vcf.gz
+*.bcf
+*.bam
+*.bai
+*.cram
+*.bed
+*.bim
+*.fam
+*.ped
+*.map
+*.gen
+*.bgen
+*.sample
+
+# Structural / AlphaFold outputs
+*.pdb
+*.cif
+*.mmcif
+*.m8
+*.a3m
+*.pae.json
+*_scores_*.json
+*_predicted_aligned_error_*.json
+
+# Archives / large blobs
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+
+# Figures / rendered output (regenerated from code)
+*.png
+*.jpg
+*.jpeg
+*.tiff
+*.pdf
+*.svg
+*.html
+*.knit.md
+
+# Vendored environments / software (use envs/ instead)
+vvg-box/
+**/.snakemake/
+**/__pycache__/
+*.pyc
+.Rproj.user/
+.Rhistory
+renv/library/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+*~
+.ipynb_checkpoints/
+
+# Explicit allow-list overrides (config files must be tracked)
+!*.yaml
+!*.yml
+!config/**
