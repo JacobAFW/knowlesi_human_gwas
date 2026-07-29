@@ -102,7 +102,7 @@ FILTERED:
 ```{bash,eval=F}
 cd $WARP_BASE
 
-# Base cleaning (run once, reused across all three MAF tiers)
+# Base cleaning + MAF 5% set
 plink --bfile combined_axiom_plus_imputed_clean --recode --set-hh-missing --out cleaned
 plink --file cleaned --geno 0.2 --make-bed --out cleaned
 plink --bfile cleaned --recode --out cleaned
@@ -110,24 +110,21 @@ plink --file cleaned --mind 0.2 --make-bed --out cleaned
 plink --bfile cleaned --recode --out cleaned
 plink --bfile cleaned --hwe 1e-6 --make-bed --out hw
 plink --bfile hw --recode --out hw
-
-# MAF 5% set — own subdir for parallel structure with maf_03/maf_01
-mkdir -p maf_05
-plink --file hw --maf 0.05 --make-bed --out maf_05/hw_maf
-plink --bfile maf_05/hw_maf --recode --out maf_05/hw_maf
-plink --file maf_05/hw_maf --indep-pairwise 50 5 0.5 --out maf_05/hw_maf_ld
-plink --bfile maf_05/hw_maf --recode --make-bed --exclude maf_05/hw_maf_ld.prune.out --out maf_05/hw_maf_ld
+plink --file hw --maf 0.05 --make-bed --out hw_maf
+plink --bfile hw_maf --recode --out hw_maf
+plink --file hw_maf --indep-pairwise 50 5 0.5 --out hw_maf_ld
+plink --bfile hw_maf --recode --make-bed --exclude hw_maf_ld.prune.out --out hw_maf_ld
 
 # MAF 3% set
 mkdir -p maf_03
-plink --file hw --maf 0.03 --make-bed --out maf_03/hw_maf
+plink --file cleaned --maf 0.03 --make-bed --out maf_03/hw_maf
 plink --bfile maf_03/hw_maf --recode --out maf_03/hw_maf
 plink --file maf_03/hw_maf --indep-pairwise 50 5 0.5 --out maf_03/hw_maf_ld
 plink --bfile maf_03/hw_maf --recode --make-bed --exclude maf_03/hw_maf_ld.prune.out --out maf_03/hw_maf_ld
 
 # MAF 1% set
 mkdir -p maf_01
-plink --file hw --maf 0.01 --make-bed --out maf_01/hw_maf
+plink --file cleaned --maf 0.01 --make-bed --out maf_01/hw_maf
 plink --bfile maf_01/hw_maf --recode --out maf_01/hw_maf
 plink --file maf_01/hw_maf --indep-pairwise 50 5 0.5 --out maf_01/hw_maf_ld
 plink --bfile maf_01/hw_maf --recode --make-bed --exclude maf_01/hw_maf_ld.prune.out --out maf_01/hw_maf_ld
@@ -294,21 +291,11 @@ CLI flags used:
    inclusion-of-large-effect-loci step
 
 ```{bash,eval=F}
-# Create output dirs (absolute, before we cd away).
-# Repeat this whole block with maf_03 / maf_01 substituted for maf_05
-# to cover the other two frequency tiers.
-mkdir -p $WARP_BASE/maf_05/basic
-mkdir -p $WARP_BASE/maf_05/covar
-mkdir -p $WARP_BASE/maf_05/hba
-
-# warpedLMM-py3 is a local source tree, NOT a pip-installed package — the
-# python venv activated in the header is the generic /g/data/pq84 python,
-# which doesn't expose warpedlmm. So we cd into the warpedLMM-py3 tree
-# (matches the original invocation in finding_optimal_model.Rmd line 417)
-# and pass absolute paths to every input/output.
-cd $WARP_PY
+# Working dir for the current MAF (set once and reuse)
+cd $WARP_BASE/maf_05         # then re-run the block in maf_03/, maf_01/
 
 # --- BASIC ---
+mkdir -p basic
 python3 -m warpedlmm \
 	$WARP_BASE/maf_05/warpedLMM.bed \
 	$WARP_BASE/maf_05/warpedLMM_clean.fam \
@@ -318,6 +305,7 @@ python3 -m warpedlmm \
 	--random_restarts 5
 
 # --- COVAR (age + sex) ---
+mkdir -p covar
 python3 -m warpedlmm \
 	$WARP_BASE/maf_05/warpedLMM_covar.bed \
 	$WARP_BASE/maf_05/warpedLMM_covar_clean.fam \
@@ -328,6 +316,7 @@ python3 -m warpedlmm \
 	--random_restarts 5
 
 # --- HBA (age + sex + hba37, alpha-globin subset) ---
+mkdir -p hba
 python3 -m warpedlmm \
 	$WARP_BASE/maf_05/warpedLMM_hba.bed \
 	$WARP_BASE/maf_05/warpedLMM_hba_clean.fam \
@@ -357,23 +346,22 @@ template you used in `imputation_1000G.Rmd`:
 # (set up modules + paths as above, then the three warpedlmm invocations)
 ```
 
-# Plotting (per MAF, per model)
+# Plotting (per MAF; auto-discovers model subdirs)
 
-Reuse the existing R plotter — same script the original warpedLMM run
-used. It expects to be run from inside the output directory (it reads
-`testing_K0_ld.tsv` etc. relative to cwd), so we cd in per model.
+The updated warped plotter now recursively discovers
+`gwas_results.feather` files under the current working directory and
+writes outputs back into each model directory. So run it once from each
+MAF directory (`maf_05`, `maf_03`, `maf_01`) rather than once per model.
 
 ```{bash,eval=F}
-cd $WARP_BASE/maf_05/basic
+cd $WARP_BASE/maf_05
 Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
 
-cd $WARP_BASE/maf_05/covar
+cd $WARP_BASE/maf_03
 Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
 
-cd $WARP_BASE/maf_05/hba
+cd $WARP_BASE/maf_01
 Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
-
-# Repeat for $WARP_BASE/maf_03/{basic,covar,hba} and $WARP_BASE/maf_01/{basic,covar,hba}
 ```
 
 # Annotation
@@ -385,107 +373,139 @@ SNPs that have no Axiom rsID within ±50 kb (the existing `imputation_1000G`
 block uses 50 kb despite the comment saying ±1000 bp; we keep 50 kb here
 for parity).
 
-## Get gene annotations from the annotated VCF
+## Prepare per-directory hit tables (all MAF × model combinations)
 
-Run from inside whichever output directory you're annotating (e.g.
-`$WARP_BASE/maf_05/covar`).
+Run once from anywhere; no manual `cd` needed.
 
 ```{bash,eval=F}
-awk '{print $4}' sig_snps_testing_K0_ld.txt | sed -e 's/"//g' > grep_patterns.txt
-bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sig_snps_testing_K0_ld_annotation.txt
+WARP_BASE="/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
 
-awk '{print $4}' sug_snps_testing_K0_ld.txt | sed -e 's/"//g' > grep_patterns.txt
-bcftools view /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/export/reccommended_annotated.vcf.gz | grep -f grep_patterns.txt > sug_snps_testing_K0_ld_annotation.txt
+for maf in maf_05 maf_03 maf_01; do
+	for model in basic covar hba; do
+		d="$WARP_BASE/$maf/$model"
+		[[ -d "$d" ]] || continue
+
+		for f in "$d"/sig_snps_*_K0_ld.txt "$d"/sug_snps_*_K0_ld.txt; do
+			[[ -f "$f" ]] || continue
+			base=$(basename "$f" .txt)
+			awk 'BEGIN{OFS="\t"} NR==1{print "Chr","ChrPos"; next} {print $1,$2}' "$f" > "$d/${base}_chrpos.tsv"
+		done
+	done
+done
 ```
 
 ## Annotate imputed SNPs (no annotation from Axiom)
 
 How many lead hits are imputed and don't have a nearby Axiom-typed proxy?
-This is the same logic as `imputation_1000G.Rmd` — adapted to read the
-warpedlmm-produced .txt outputs (which have the same column layout as the
-fastlmm versions for the suggestive/significant tables).
+Run once from anywhere; this loops over all `{maf_05,maf_03,maf_01}/{basic,covar,hba}`
+directories and writes `full_annotation.tsv` + `imputed_snps_no_lead.tsv`
+inside each model directory.
 
 ```{R,eval=F}
 library(tidyverse)
 
-axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+WARP_BASE <- "/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv"
 
-# Read in warpedLMM results (sig + sug)
-gwas_results <- read_tsv("sig_snps_testing_K0_ld.txt", col_names = FALSE) %>%
-	select(rsID = X4, Chr = X5, Pos = X7, PValue = X8, SnpWeight = X9, SnpWeightSE = X10, EffectSize = X11) %>%
-	add_column(Threshold = "sig") %>%
-	rbind(
-		read_tsv("sug_snps_testing_K0_ld.txt", col_names = FALSE, skip = 11) %>%
-			select(rsID = X4, Chr = X5, Pos = X7, PValue = X8, SnpWeight = X9, SnpWeightSE = X10, EffectSize = X11) %>%
-			add_column(Threshold = "sug")
-	)
+extract_gene_name <- function(assoc_gene) {
+	if (is.na(assoc_gene) || assoc_gene == "---") return(NA_character_)
+	entries <- str_split(assoc_gene, " /// ")[[1]]
+	for (entry in entries) {
+		parts <- str_split(str_trim(entry), " // ")[[1]]
+		if (length(parts) >= 5 && str_trim(parts[5]) != "---" && str_trim(parts[5]) != "") {
+			return(str_trim(parts[5]))
+		}
+	}
+	NA_character_
+}
 
-# Read in annotations
-axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+axiom_anno_df <- read_csv(axiom_anno, comment = "#", show_col_types = FALSE) %>%
 	mutate(
-		dbsnp    = na_if(`dbSNP RS ID`,    "---"),
-		extended = na_if(`Extended RSID`,  "---"),
-		cust     = na_if(`cust_rsid`,      "---"),
-		rsid_final = coalesce(dbsnp, extended, cust)
+		Chromosome = suppressWarnings(as.numeric(Chromosome)),
+		Pos = suppressWarnings(as.numeric(`Physical Position`)),
+		gene_name = map_chr(`Associated Gene`, extract_gene_name)
 	) %>%
-	filter(!is.na(rsid_final)) %>%
-	distinct(rsid_final, .keep_all = TRUE)
+	filter(!is.na(Chromosome), !is.na(Pos)) %>%
+	distinct(Chromosome, Pos, .keep_all = TRUE) %>%
+	select(Chromosome, Pos, gene_name)
 
-# Join datasets
-gwas_results_annotated <- gwas_results %>%
-	left_join(axiom_anno_df, by = c("rsID" = "rsid_final")) %>%
-	arrange(Chr, Pos)
+model_dirs <- expand.grid(
+	maf = c("maf_05", "maf_03", "maf_01"),
+	model = c("basic", "covar", "hba"),
+	stringsAsFactors = FALSE
+) %>%
+	transmute(dir = file.path(WARP_BASE, maf, model)) %>%
+	pull(dir)
 
-write_tsv(gwas_results_annotated, "full_annotation.tsv")
+for (d in model_dirs) {
+	if (!dir.exists(d)) next
 
-# Identify imputed vs non-imputed SNPs (imputed lead SNPs typically don't
-# have an "rs" prefix in this dataset)
-lead_snp_df <- gwas_results_annotated %>%
-	mutate(is_imputed = !str_detect(rsID, "^rs"))
+	sig_file <- list.files(d, pattern = "^sig_snps_.*_K0_ld\\.txt$", full.names = TRUE)
+	sug_file <- list.files(d, pattern = "^sug_snps_.*_K0_ld\\.txt$", full.names = TRUE)
+	if (length(sig_file) == 0 && length(sug_file) == 0) next
 
-# Separate imputed and non-imputed
-imputed_snps     <- lead_snp_df %>% filter(is_imputed)
-non_imputed_snps <- lead_snp_df %>% filter(!is_imputed) %>% select(Chr, Pos)
+	sig_df <- if (length(sig_file) > 0) {
+		read_tsv(sig_file[1], show_col_types = FALSE) %>% mutate(Threshold = "sig")
+	} else {
+		tibble()
+	}
 
-# Check whether each imputed lead has a non-imputed Axiom hit within ±50 kb
-# (matches the proximity threshold used in the severity fastLMM annotation
-# block; fastLMM block had a misleading "±1000 bp" comment but the code
-# uses 50000)
-lead_status <- imputed_snps %>%
-	rowwise() %>%
-	mutate(
-		lead_snp = if_else(
-			any(
-				abs(non_imputed_snps$Pos - Pos) <= 50000 &
-				non_imputed_snps$Chr == Chr
-			),
-			"Yes", "No"
-		)
-	) %>%
-	ungroup() %>%
-	select(rsID, lead_snp)
+	sug_df <- if (length(sug_file) > 0) {
+		read_tsv(sug_file[1], show_col_types = FALSE) %>% mutate(Threshold = "sug")
+	} else {
+		tibble()
+	}
 
-# Merge back
-lead_snp_df <- lead_snp_df %>%
-	left_join(lead_status, by = "rsID") %>%
-	mutate(lead_snp = if_else(is.na(lead_snp), "Yes", lead_snp))   # rs* hits get "Yes" by definition
+	gwas_results <- bind_rows(sig_df, sug_df) %>%
+		mutate(
+			Chr = suppressWarnings(as.numeric(Chr)),
+			Pos = suppressWarnings(as.numeric(ChrPos))
+		) %>%
+		filter(!is.na(Chr), !is.na(Pos))
 
-lead_snp_df %>%
-	relocate(lead_snp, is_imputed) %>%
-	write_tsv("full_annotation.tsv")
+	if (nrow(gwas_results) == 0) next
 
-# Imputed lead SNPs with no Axiom-typed proxy nearby — these are the
-# genuinely "new" warpedLMM hits introduced by imputation.
-lead_snp_df %>%
-	filter(is_imputed & lead_snp == "No") %>%
-	select(rsID, Chr, Pos, PValue, SnpWeight, SnpWeightSE, EffectSize, Threshold) %>%
-	arrange(Chr, Pos) %>%
-	mutate(
-		new_signal = c(TRUE, diff(Pos) > 50000 | diff(Chr) != 0),
-		signal_id  = cumsum(new_signal)
-	) %>%
-	select(-new_signal) %>%
-	write_tsv("imputed_snps_no_lead.tsv")
+	gwas_results_annotated <- gwas_results %>%
+		left_join(axiom_anno_df, by = c("Chr" = "Chromosome", "Pos" = "Pos")) %>%
+		mutate(
+			rsID = paste0("chr", as.integer(Chr), ":", as.integer(Pos)),
+			label = coalesce(gene_name, rsID),
+			is_imputed = is.na(gene_name)
+		) %>%
+		arrange(Chr, Pos)
+
+	# Check whether each imputed hit has an Axiom-typed SNP within ±50 kb
+	lead_status <- gwas_results_annotated %>%
+		filter(is_imputed) %>%
+		rowwise() %>%
+		mutate(
+			lead_snp = if_else(
+				any(axiom_anno_df$Chromosome == Chr & abs(axiom_anno_df$Pos - Pos) <= 50000),
+				"Yes", "No"
+			)
+		) %>%
+		ungroup() %>%
+		select(rsID, lead_snp)
+
+	lead_snp_df <- gwas_results_annotated %>%
+		left_join(lead_status, by = "rsID") %>%
+		mutate(lead_snp = if_else(is.na(lead_snp), "Yes", lead_snp))
+
+	write_tsv(lead_snp_df %>% relocate(lead_snp, is_imputed), file.path(d, "full_annotation.tsv"))
+
+	lead_snp_df %>%
+		filter(is_imputed & lead_snp == "No") %>%
+		select(rsID, Chr, Pos, PValue, Beta, SE, warped, Threshold) %>%
+		arrange(Chr, Pos) %>%
+		mutate(
+			new_signal = c(TRUE, diff(Pos) > 50000 | diff(Chr) != 0),
+			signal_id  = cumsum(new_signal)
+		) %>%
+		select(-new_signal) %>%
+		write_tsv(file.path(d, "imputed_snps_no_lead.tsv"))
+
+	message("Annotated: ", d)
+}
 ```
 
 # Post-hoc exploration
@@ -500,24 +520,22 @@ have been produced by the plotting/summary script as
 ```{R,eval=F}
 library(tidyverse)
 
-# Reuse the column header from one of the suggestive output tables;
-# add_column / relocate inserts a leading sentinel column to absorb the
-# unnamed first column the .txt files carry.
-column_names <- read_tsv("basic/sug_snps_testing_K0_ld.txt", col_names = FALSE, n_max = 1) %>%
-	add_column(to_drop = NA) %>%
-	relocate(to_drop) %>%
-	unlist() %>%
-	as.character()
+pick_output_file <- function(dir, pattern) {
+	files <- list.files(dir, pattern = pattern, full.names = TRUE)
+	if (length(files) == 0) stop("Missing expected output file in: ", dir)
+	files[1]
+}
 
-simple <- read_tsv("basic/sug_snps_testing_K0_ld.txt", col_names = column_names)
-covar  <- read_tsv("covar/sug_snps_testing_K0_ld.txt", col_names = column_names)
+# warpedLMM outputs have no SNP/rsID column; use Chr + ChrPos as the key.
+simple <- read_tsv(pick_output_file("basic", "^sug_snps_.*_K0_ld\\.txt$"))
+covar  <- read_tsv(pick_output_file("covar", "^sug_snps_.*_K0_ld\\.txt$"))
 
 # SNPs unique to one model (i.e. discordant between basic and covar)
 discordant_snps <- bind_rows(
 	simple %>% mutate(source = "simple"),
 	covar  %>% mutate(source = "covar")
 ) %>%
-	group_by(SNP, Chr, ChrPos) %>%
+	group_by(Chr, ChrPos) %>%
 	summarise(n_sources = n_distinct(source), .groups = "drop") %>%
 	filter(n_sources == 1) %>%
 	left_join(
@@ -525,33 +543,35 @@ discordant_snps <- bind_rows(
 			simple %>% mutate(source = "simple"),
 			covar  %>% mutate(source = "covar")
 		),
-		by = c("SNP", "Chr", "ChrPos")
+		by = c("Chr", "ChrPos")
 	)
 
 # SNPs shared across both models
 overlapping_snps <- inner_join(
-	simple %>% select(SNP, Chr, ChrPos),
-	covar  %>% select(SNP, Chr, ChrPos),
-	by = c("SNP", "Chr", "ChrPos")
+	simple %>% select(Chr, ChrPos),
+	covar  %>% select(Chr, ChrPos),
+	by = c("Chr", "ChrPos")
 )
 
-# Annotate discordant SNPs against Axiom annotation
-axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+# Annotate discordant variants by position against Axiom annotation
+axiom_anno_path <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv"
 
-axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+axiom_anno_df <- read_csv(axiom_anno_path, comment = "#") %>%
 	mutate(
-		dbsnp    = na_if(`dbSNP RS ID`,    "---"),
-		extended = na_if(`Extended RSID`,  "---"),
-		cust     = na_if(`cust_rsid`,      "---"),
+		Chromosome = suppressWarnings(as.numeric(Chromosome)),
+		Pos        = suppressWarnings(as.numeric(`Physical Position`)),
+		dbsnp      = na_if(`dbSNP RS ID`,   "---"),
+		extended   = na_if(`Extended RSID`, "---"),
+		cust       = na_if(`cust_rsid`,     "---"),
 		rsid_final = coalesce(dbsnp, extended, cust)
 	) %>%
-	filter(!is.na(rsid_final)) %>%
-	distinct(rsid_final, .keep_all = TRUE)
+	filter(!is.na(Chromosome), !is.na(Pos)) %>%
+	distinct(Chromosome, Pos, .keep_all = TRUE)
 
 discordant_snps_annotated <- discordant_snps %>%
-	left_join(axiom_anno_df, by = c("SNP" = "rsid_final")) %>%
+	left_join(axiom_anno_df, by = c("Chr" = "Chromosome", "ChrPos" = "Pos")) %>%
 	arrange(Chr, ChrPos) %>%
-	select(SNP, Chr, ChrPos, source, PValue, `Associated Gene`)
+	select(Chr, ChrPos, source, PValue, rsid_final, `Associated Gene`)
 
 write_tsv(discordant_snps_annotated, "discordant_snps_annotated.tsv")
 ```
@@ -565,41 +585,43 @@ convention so the two analyses are directly comparable).
 ```{R,eval=F}
 library(tidyverse)
 
-column_names <- read_tsv("maf_05/covar/sug_snps_testing_K0_ld.txt", col_names = FALSE, n_max = 1) %>%
-	add_column(to_drop = NA) %>%
-	relocate(to_drop) %>%
-	unlist() %>%
-	as.character()
+pick_output_file <- function(dir, pattern) {
+	files <- list.files(dir, pattern = pattern, full.names = TRUE)
+	if (length(files) == 0) stop("Missing expected output file in: ", dir)
+	files[1]
+}
 
-maf5 <- read_tsv("maf_05/covar/sug_snps_testing_K0_ld.txt", col_names = column_names) %>% add_column(source = "maf5")
-maf3 <- read_tsv("maf_03/covar/sug_snps_testing_K0_ld.txt", col_names = column_names) %>% add_column(source = "maf3")
-maf1 <- read_tsv("maf_01/covar/sug_snps_testing_K0_ld.txt", col_names = column_names) %>% add_column(source = "maf1")
+# warpedLMM outputs have no SNP/rsID column; join by Chr + ChrPos.
+maf5 <- read_tsv(pick_output_file("maf_05/covar", "^sug_snps_.*_K0_ld\\.txt$")) %>% add_column(source = "maf5")
+maf3 <- read_tsv(pick_output_file("maf_03/covar", "^sug_snps_.*_K0_ld\\.txt$")) %>% add_column(source = "maf3")
+maf1 <- read_tsv(pick_output_file("maf_01/covar", "^sug_snps_.*_K0_ld\\.txt$")) %>% add_column(source = "maf1")
 
 # Hits that show up at MAF1/MAF3 but not MAF5 — the "rare-variant rescue"
 # fraction, primarily of interest for malaria-protective alleles that are
 # at low frequency in this Indonesian cohort.
-low_maf <- maf1 %>%
-	rbind(maf3) %>%
-	unique() %>%
-	anti_join(maf5, by = c("SNP", "Chr", "ChrPos"))
+low_maf <- bind_rows(maf1, maf3) %>%
+	distinct(Chr, ChrPos, .keep_all = TRUE) %>%
+	anti_join(maf5, by = c("Chr", "ChrPos"))
 
-# Annotate
-axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+# Annotate by position against the Axiom annotation
+axiom_anno_path <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv"
 
-axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+axiom_anno_df <- read_csv(axiom_anno_path, comment = "#") %>%
 	mutate(
-		dbsnp    = na_if(`dbSNP RS ID`,    "---"),
-		extended = na_if(`Extended RSID`,  "---"),
-		cust     = na_if(`cust_rsid`,      "---"),
+		Chromosome = suppressWarnings(as.numeric(Chromosome)),
+		Pos        = suppressWarnings(as.numeric(`Physical Position`)),
+		dbsnp      = na_if(`dbSNP RS ID`,   "---"),
+		extended   = na_if(`Extended RSID`, "---"),
+		cust       = na_if(`cust_rsid`,     "---"),
 		rsid_final = coalesce(dbsnp, extended, cust)
 	) %>%
-	filter(!is.na(rsid_final)) %>%
-	distinct(rsid_final, .keep_all = TRUE)
+	filter(!is.na(Chromosome), !is.na(Pos)) %>%
+	distinct(Chromosome, Pos, .keep_all = TRUE)
 
 low_maf_annotated <- low_maf %>%
-	left_join(axiom_anno_df, by = c("SNP" = "rsid_final")) %>%
+	left_join(axiom_anno_df, by = c("Chr" = "Chromosome", "ChrPos" = "Pos")) %>%
 	arrange(Chr, ChrPos) %>%
-	select(SNP, Chr, ChrPos, source, PValue, `Associated Gene`, module)
+	select(Chr, ChrPos, source, PValue, rsid_final, `Associated Gene`)
 
 write_tsv(low_maf_annotated, "low_maf_snps_annotated.tsv")
 ```
@@ -617,20 +639,23 @@ on parasitemia even if they don't survive a primary p-value cutoff.
 ```{R,eval=F}
 library(tidyverse)
 
-axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/"
+axiom_anno_path <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv"
 
-axiom_anno_df <- read_csv(paste0(axiom_anno, "Axiom_Pk_mal.na36.r1.a1.annot.csv"), comment = "#") %>%
+# Build a position-keyed annotation table (warpedLMM has no rsID column)
+axiom_anno_df <- read_csv(axiom_anno_path, comment = "#") %>%
 	mutate(
-		dbsnp    = na_if(`dbSNP RS ID`,    "---"),
-		extended = na_if(`Extended RSID`,  "---"),
-		cust     = na_if(`cust_rsid`,      "---"),
+		Chromosome = suppressWarnings(as.numeric(Chromosome)),
+		Pos        = suppressWarnings(as.numeric(`Physical Position`)),
+		dbsnp      = na_if(`dbSNP RS ID`,   "---"),
+		extended   = na_if(`Extended RSID`, "---"),
+		cust       = na_if(`cust_rsid`,     "---"),
 		rsid_final = coalesce(dbsnp, extended, cust)
 	) %>%
-	filter(!is.na(rsid_final)) %>%
-	distinct(rsid_final, .keep_all = TRUE)
+	filter(!is.na(Chromosome), !is.na(Pos)) %>%
+	distinct(Chromosome, Pos, .keep_all = TRUE)
 
 target_genes <- axiom_anno_df %>%
-	select(rsid_final, `Associated Gene`) %>%
+	select(Chromosome, Pos, rsid_final, `Associated Gene`) %>%
 	filter(grepl("Duffy",  `Associated Gene`) | # Duffy
 	       grepl("ACKR1",  `Associated Gene`) | # DARC - Duffy Antigen Receptor for Chemokines
 	       grepl("HBB",    `Associated Gene`) | # HBB / Sickle Cell
@@ -643,8 +668,9 @@ target_genes_clean <- target_genes %>%
 	filter(!is.na(gene_match))
 
 # Match warpedLMM hits at maf_01/covar (the most permissive frequency tier)
-host_hits <- read_tsv("maf_01/covar/testing_K0_ld.tsv") %>%
-	inner_join(target_genes_clean, by = c("SNP" = "rsid_final"))
+# Join by chromosome + position because warpedLMM output has no rsID column.
+host_hits <- read_tsv(pick_output_file("maf_01/covar", "^sug_snps_.*_K0_ld\\.txt$")) %>%
+	inner_join(target_genes_clean, by = c("Chr" = "Chromosome", "ChrPos" = "Pos"))
 
 host_hits %>%
 	count(gene_match) %>%
@@ -686,3 +712,14 @@ intended comparison is:
 
 This last step lives outside this Rmd and will happen back in the local
 manuscript directory on Mon 11 once the Gadi run completes.
+
+
+```{bash,eval=F}
+cd /g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g
+
+plink --bfile combined_axiom_plus_imputed_clean \
+      --extract range lead_regions.txt \
+      --maf 0.01 \
+      --keep-allele-order \
+      --make-bed --out host_leads_regions
+```
