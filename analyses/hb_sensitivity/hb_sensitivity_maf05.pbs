@@ -1,0 +1,45 @@
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N warpedlmm_hb_maf05
+#PBS -j oe
+#PBS -m ae
+#PBS -l walltime=48:00:00,mem=80GB,ncpus=10,jobfs=5GB
+#PBS -l storage=gdata/pq84+scratch/pq84
+#PBS -M <email>
+
+# HB carrier-flag covariate sensitivity — parasitemia warpedLMM, maf_05 tier.
+# One of three sibling jobs (maf05 / maf03 / maf01), submitted in parallel.
+# Runs the carrier models against the EXISTING warpedLMM_hba* genotype inputs;
+# only --covariates changes per model. allhb auto-skips while HbE is gated off.
+
+module load bcftools/1.12
+module load java/jdk-8.40
+module load R/4.3.1
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+source /g/data/pq84/python-3.9.2/bin/activate
+
+WARP_BASE="/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+WARP_PY="/g/data/pq84/malaria/warpedLMM-py3"
+MAF=maf_05
+
+cd $WARP_PY   # warpedlmm-py3 is a source tree; run from here with absolute paths
+
+for MODEL in hba37bin allhba allhb; do
+	# skip allhb unless its covar file was built (HbE gate). Full if-block so it
+	# stays safe even if someone later adds `set -euo pipefail`.
+	if [ "$MODEL" = "allhb" ] && [ ! -f $WARP_BASE/multi_column_covar_allhb.csv ]; then
+		continue
+	fi
+	mkdir -p $WARP_BASE/$MAF/$MODEL
+	python3 -m warpedlmm \
+		$WARP_BASE/$MAF/warpedLMM_hba.bed \
+		$WARP_BASE/$MAF/warpedLMM_hba_clean.fam \
+		--covariates $WARP_BASE/multi_column_covar_${MODEL}.csv \
+		--k0-snp-file $WARP_BASE/$MAF/warpedLMM_hba_ld.bed \
+		--output_directory $WARP_BASE/$MAF/$MODEL \
+		--save \
+		--random_restarts 5
+done

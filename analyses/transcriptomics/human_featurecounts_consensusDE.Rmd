@@ -1,0 +1,808 @@
+---
+title: "Human host RNA-seq consensus DE (featureCounts + RUV + 3-tool overlap)"
+author: "Jacob Westaway"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+## Overview
+
+This draft is based on the workflow logic in `de_custom_um_control.R`, adapted for human featureCounts output from:
+
+- `/g/data/pq84/malaria/Pk_trancsriptomics/smk_trinity_assembly_2/output/featurecounts_human/counts_matrix.txt`
+- `/g/data/pq84/malaria/Pk_trancsriptomics/smk_trinity_assembly_2/output/featurecounts_human/counts_matrix.txt.summary`
+
+It includes:
+
+1. Sample-level QC from featureCounts summary.
+2. Filtering to high-assignment samples (default: >=20% assigned).
+3. RUV correction (`RUVr`, `k=1`) estimated separately per outcome model.
+4. DE with 3 tools: `DESeq2`, `edgeR`, `voom-limma`.
+5. Consensus DE as overlap across all 3 tools.
+6. Covariates aligned to the current host-focused workflow: `batch + sex + age + W_1 + outcome`.
+7. Two analysis modes:
+   - Severity (`Um` vs `Sm`)
+   - Parasitemia (continuous)
+
+> Note: this is intentionally compact (no transcript-length filter; minimal PCA output).
+
+```{bash,eval=F}
+start_pbs_big_boy
+module load R/4.3.1 
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
+module load python3/3.12.1
+cd /g/data/pq84/malaria/Pk_trancsriptomics/outputs/analyses
+```
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+library(tidyverse)
+library(SummarizedExperiment)
+library(edgeR)
+library(DESeq2)
+library(limma)
+library(RUVSeq)
+library(Biobase)
+library(matrixStats)
+library(patchwork)
+
+# Keep this FALSE while reviewing draft
+run_pipeline <- FALSE
+```
+
+## Inputs and configuration
+
+```{r config}
+# ---------- Input files ----------
+counts_file <- "/g/data/pq84/malaria/Pk_trancsriptomics/smk_trinity_assembly_2/output/featurecounts_human/counts_matrix.txt"
+summary_file <- "/g/data/pq84/malaria/Pk_trancsriptomics/smk_trinity_assembly_2/output/featurecounts_human/counts_matrix.txt.summary"
+meta_file <- "/g/data/pq84/malaria/Pk_trancsriptomics/outputs/analyses/full_meta_for_de.tsv"
+idc_file <- "/g/data/pq84/malaria/Pk_trancsriptomics/outputs/analyses/idc_mapping/pk_ref/scaden_mean_proportions.txt"
+
+# ---------- Output ----------
+out_root <- "/g/data/pq84/malaria/Pk_trancsriptomics/outputs/analyses/human_featurecounts_consensus"
+dir.create(out_root, recursive = TRUE, showWarnings = FALSE)
+
+# ---------- Analysis profile ----------
+# legacy: original draft settings (higher power)
+# v2: stricter/cleaner defaults
+analysis_profile <- "legacy"  # "legacy" or "v2"
+
+if (analysis_profile == "legacy") {
+  min_assignment_pct <- 20
+  padj_cutoff <- 0.05
+  lfc_cutoff_severity <- 1
+  lfc_cutoff_parasitemia <- 0
+  consensus_require_same_direction <- FALSE
+  assignment_total_mode <- "assigned_plus_nofeatures"
+  use_filterByExpr <- FALSE
+} else {
+  min_assignment_pct <- 30
+  padj_cutoff <- 0.05
+  lfc_cutoff_severity <- 1
+  lfc_cutoff_parasitemia <- 0.1
+  consensus_require_same_direction <- TRUE
+  assignment_total_mode <- "all_statuses"
+  use_filterByExpr <- TRUE
+}
+
+# ---------- RUV ----------
+ruv_k <- 1
+
+# ---------- Outcomes to run ----------
+# Options: c("severity"), c("parasitemia"), c("severity", "parasitemia")
+outcomes_to_run <- c("severity", "parasitemia")
+```
+
+## Helper functions
+
+```{r helpers}
+clean_sample_id <- function(x) {
+  x %>%
+    basename() %>%
+    str_remove("_Aligned.*") %>%
+    str_remove("\\.txt$") %>%
+    str_remove("_HALF$") %>%
+    str_remove("^ZS_")
+}
+
+read_featurecounts_matrix <- function(path) {
+  raw <- utils::read.table(
+    path,
+    header = TRUE,
+    sep = "",
+    comment.char = "#",
+    fill = TRUE,
+    check.names = FALSE,
+    quote = "",
+    stringsAsFactors = FALSE
+  )
+
+  annot_cols <- c("Geneid", "Chr", "Start", "End", "Strand", "Length")
+  stopifnot(all(annot_cols %in% colnames(raw)))
+
+  count_df <- raw %>%
+    dplyr::select(all_of(annot_cols), everything())
+
+  sample_cols <- setdiff(colnames(count_df), annot_cols)
+
+  counts <- count_df %>%
+    dplyr::select(all_of(sample_cols)) %>%
+    as.matrix()
+  rownames(counts) <- count_df$Geneid
+  mode(counts) <- "numeric"
+
+  annotation <- count_df %>%
+    dplyr::select(all_of(annot_cols))
+
+  list(counts = counts, annotation = annotation, sample_cols = sample_cols)
+}
+
+parse_featurecounts_summary <- function(path) {
+  x <- utils::read.table(
+    path,
+    header = TRUE,
+    sep = "",
+    comment.char = "#",
+    fill = TRUE,
+    check.names = FALSE,
+    quote = "",
+    stringsAsFactors = FALSE
+  )
+  mat <- as.data.frame(x, check.names = FALSE)
+  rownames(mat) <- mat[[1]]
+  mat[[1]] <- NULL
+
+  assigned <- as.numeric(mat["Assigned", ])
+  unassigned_no_feat <- as.numeric(mat["Unassigned_NoFeatures", ])
+  total <- if (assignment_total_mode == "all_statuses") {
+    colSums(mat, na.rm = TRUE)
+  } else {
+    assigned + unassigned_no_feat
+  }
+
+  tibble(
+    sample_col = colnames(mat),
+    sample_id = clean_sample_id(colnames(mat)),
+    assigned = assigned,
+    unassigned_no_features = unassigned_no_feat,
+    total = total,
+    assignment_pct = ifelse(total > 0, 100 * assigned / total, NA_real_)
+  )
+}
+
+validate_featurecounts_inputs <- function(counts_obj, qc_tbl) {
+  sample_match <- identical(colnames(counts_obj$counts), qc_tbl$sample_col)
+  list(
+    n_genes = nrow(counts_obj$counts),
+    n_samples = ncol(counts_obj$counts),
+    n_qc_samples = nrow(qc_tbl),
+    sample_order_match = sample_match
+  )
+}
+
+build_meta_with_idc <- function(meta_path, idc_path) {
+  idc_df <- readr::read_tsv(idc_path, show_col_types = FALSE) %>%
+    mutate(sample_id = str_replace(sample_id, "-", "_")) %>%
+    mutate(
+      schizont = schizont * 100,
+      ring = ring * 100,
+      trophozoite = trophozoite * 100
+    ) %>%
+    pivot_longer(cols = -sample_id, names_to = "celltype", values_to = "prop") %>%
+    group_by(sample_id) %>%
+    slice_max(order_by = prop, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    dplyr::select(sample_id, celltype) %>%
+    left_join(
+      readr::read_tsv(idc_path, show_col_types = FALSE) %>%
+        mutate(sample_id = str_replace(sample_id, "-", "_")) %>%
+        mutate(
+          schizont = schizont * 100,
+          ring = ring * 100,
+          trophozoite = trophozoite * 100
+        ),
+      by = "sample_id"
+    )
+
+  meta <- utils::read.table(
+    meta_path,
+    header = TRUE,
+    sep = "",
+    fill = TRUE,
+    comment.char = "",
+    check.names = FALSE,
+    quote = "",
+    stringsAsFactors = FALSE
+  ) %>%
+    as_tibble()
+
+  names(meta) <- names(meta) %>%
+    str_trim() %>%
+    str_replace_all("\\s+", "_") %>%
+    str_to_lower()
+
+  if (!"sampleid" %in% names(meta) && !"file" %in% names(meta)) {
+    stop("Could not find a sample file/id column in metadata: expected 'file' or 'sampleid'.")
+  }
+
+  if (!"sampleid" %in% names(meta)) {
+    meta <- meta %>% rename(sampleid = file)
+  }
+
+  if (!"file" %in% names(meta)) {
+    meta <- meta %>% mutate(file = sampleid)
+  }
+
+  meta <- meta %>%
+    mutate(sample_id = clean_sample_id(sampleid)) %>%
+    left_join(idc_df, by = "sample_id")
+
+  meta
+}
+
+plot_qc_hist <- function(qc_tbl, out_file, threshold = 20) {
+  p <- ggplot(qc_tbl, aes(x = assignment_pct)) +
+    geom_histogram(bins = 40, fill = "grey70", color = "white") +
+    geom_vline(xintercept = threshold, linetype = "dashed", color = "red", linewidth = 1) +
+    labs(
+      x = "Assigned / (Assigned + Unassigned_NoFeatures) [%]",
+      y = "Number of samples"
+    ) +
+    theme_classic()
+
+  ggsave(out_file, p, width = 8, height = 4.5, dpi = 300)
+}
+
+safe_factor <- function(x) {
+  factor(x)
+}
+
+severity_plot_labels <- c("Um" = "Non-severe", "Sm" = "Severe")
+severity_model_labels <- c("Um" = "Non_severe", "Sm" = "Severe")
+sex_plot_labels <- c("F" = "Female", "M" = "Male")
+
+severity_fill_values <- c("Non-severe" = "#d44842", "Severe" = "#22a884")
+severity_colour_values <- c("Non-severe" = "#d44842", "Severe" = "#22a884")
+sex_colour_values <- c("Female" = "#f57d15", "Male" = "#414487")
+
+pub_theme <- theme_classic(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "bottom",
+    text = element_text(color = "black", size = 14),
+    axis.title = element_text(size = 15, color = "black"),
+    axis.text = element_text(size = 13, color = "black"),
+    axis.line = element_line(color = "black", linewidth = 0.4),
+    axis.ticks = element_line(color = "black", linewidth = 0.4),
+    legend.title = element_text(size = 14, color = "black"),
+    legend.text = element_text(size = 13, color = "black")
+  )
+
+label_severity <- function(x) {
+  factor(x, levels = names(severity_plot_labels), labels = unname(severity_plot_labels))
+}
+
+label_severity_model <- function(x) {
+  factor(x, levels = names(severity_model_labels), labels = unname(severity_model_labels))
+}
+
+label_sex <- function(x) {
+  factor(x, levels = names(sex_plot_labels), labels = unname(sex_plot_labels))
+}
+
+extract_deseq2 <- function(dds, coef_name, gene_ids) {
+  res <- results(dds, name = coef_name) %>%
+    as.data.frame() %>%
+    rownames_to_column("gene")
+
+  if (!"gene" %in% colnames(res)) {
+    res$gene <- gene_ids
+  }
+
+  res
+}
+
+extract_edger <- function(fit, coef_name_or_idx) {
+  lrt <- edgeR::glmLRT(fit, coef = coef_name_or_idx)
+  edgeR::topTags(lrt, n = Inf)$table %>%
+    as.data.frame() %>%
+    rownames_to_column("gene")
+}
+
+extract_voom <- function(fit, coef_name_or_idx) {
+  limma::topTable(fit, coef = coef_name_or_idx, number = Inf, sort.by = "P") %>%
+    as.data.frame() %>%
+    rownames_to_column("gene")
+}
+
+consensus_overlap <- function(deseq2_tbl, edger_tbl, voom_tbl,
+                              padj_col_deseq2 = "padj",
+                              padj_col_edger = "FDR",
+                              padj_col_voom = "adj.P.Val",
+                              lfc_col_deseq2 = "log2FoldChange",
+                              lfc_col_edger = "logFC",
+                              lfc_col_voom = "logFC",
+                              padj_cut = 0.05,
+                              lfc_cut = 1,
+                              require_same_direction = FALSE) {
+
+  sig_deseq2 <- deseq2_tbl %>%
+    filter(!is.na(.data[[padj_col_deseq2]]), .data[[padj_col_deseq2]] < padj_cut,
+           abs(.data[[lfc_col_deseq2]]) > lfc_cut) %>%
+    select(gene, all_of(c(padj_col_deseq2, lfc_col_deseq2)))
+
+  sig_edger <- edger_tbl %>%
+    filter(!is.na(.data[[padj_col_edger]]), .data[[padj_col_edger]] < padj_cut,
+           abs(.data[[lfc_col_edger]]) > lfc_cut) %>%
+    select(gene, all_of(c(padj_col_edger, lfc_col_edger)))
+
+  sig_voom <- voom_tbl %>%
+    filter(!is.na(.data[[padj_col_voom]]), .data[[padj_col_voom]] < padj_cut,
+           abs(.data[[lfc_col_voom]]) > lfc_cut) %>%
+    select(gene, all_of(c(padj_col_voom, lfc_col_voom)))
+
+  overlap_all <- purrr::reduce(list(sig_deseq2, sig_edger, sig_voom), inner_join, by = "gene")
+
+  if (require_same_direction && nrow(overlap_all) > 0) {
+    edger_lfc_name <- if (paste0(lfc_col_edger, ".x") %in% colnames(overlap_all)) paste0(lfc_col_edger, ".x") else lfc_col_edger
+    voom_lfc_name <- if (paste0(lfc_col_voom, ".y") %in% colnames(overlap_all)) paste0(lfc_col_voom, ".y") else lfc_col_voom
+
+    overlap_all <- overlap_all %>%
+      filter(
+        sign(.data[[lfc_col_deseq2]]) == sign(.data[[edger_lfc_name]]),
+        sign(.data[[lfc_col_deseq2]]) == sign(.data[[voom_lfc_name]])
+      )
+  }
+
+  list(
+    sig_deseq2 = sig_deseq2,
+    sig_edger = sig_edger,
+    sig_voom = sig_voom,
+    overlap_all = overlap_all,
+    summary = tibble(
+      Sig_DESeq2 = nrow(sig_deseq2),
+      Sig_edgeR = nrow(sig_edger),
+      Sig_voom = nrow(sig_voom),
+      Shared_all = nrow(overlap_all)
+    )
+  )
+}
+```
+
+## 0) Input validation
+
+```{r validate-inputs, eval=run_pipeline}
+counts_obj_check <- read_featurecounts_matrix(counts_file)
+qc_tbl_check <- parse_featurecounts_summary(summary_file)
+validation_summary <- validate_featurecounts_inputs(counts_obj_check, qc_tbl_check)
+
+validation_summary
+
+if (!validation_summary$sample_order_match) {
+  stop("Counts matrix sample columns do not match summary file order.")
+}
+```
+
+## 1) QC and sample filtering
+
+```{r qc-and-filter, eval=run_pipeline}
+# Read counts + summary
+counts_obj <- read_featurecounts_matrix(counts_file)
+qc_tbl <- parse_featurecounts_summary(summary_file)
+meta_tbl <- build_meta_with_idc(meta_file, idc_file)
+
+# Save QC table
+readr::write_tsv(qc_tbl, file.path(out_root, "sample_qc_assignment.tsv"))
+
+# Plot assignment distribution
+plot_qc_hist(
+  qc_tbl,
+  file.path(out_root, "qc_assignment_hist.png"),
+  threshold = min_assignment_pct
+)
+
+# Keep high-assignment samples
+keep_samples <- qc_tbl %>%
+  filter(assignment_pct >= min_assignment_pct) %>%
+  pull(sample_col)
+
+# Compare candidate assignment thresholds for sensitivity/power planning
+threshold_grid <- c(20, 25, 30)
+assignment_threshold_comparison <- tibble(threshold_pct = threshold_grid) %>%
+  rowwise() %>%
+  mutate(n_samples_qc_pass = sum(qc_tbl$assignment_pct >= threshold_pct, na.rm = TRUE)) %>%
+  ungroup()
+
+readr::write_tsv(assignment_threshold_comparison, file.path(out_root, "assignment_threshold_comparison.tsv"))
+
+# Subset count matrix to retained samples
+counts_f <- counts_obj$counts[, keep_samples, drop = FALSE]
+
+# Build aligned metadata
+meta_aligned <- tibble(sample_col = colnames(counts_f)) %>%
+  mutate(sample_id = clean_sample_id(sample_col)) %>%
+  left_join(meta_tbl, by = "sample_id")
+
+# Basic required fields for both analyses
+required_fields <- c("batch", "sevemal", "parasitemia", "age", "sex")
+missing_fields <- setdiff(required_fields, colnames(meta_aligned))
+if (length(missing_fields) > 0) {
+  stop("Missing required metadata columns: ", paste(missing_fields, collapse = ", "))
+}
+
+# Restrict to complete rows for shared covariates only (outcome-specific NA filtering later)
+meta_aligned <- meta_aligned %>%
+  filter(!is.na(batch), !is.na(age), !is.na(sex))
+counts_f <- counts_f[, meta_aligned$sample_col, drop = FALSE]
+
+# Save sample retention summary
+sample_filter_summary <- tibble(
+  n_samples_raw = ncol(counts_obj$counts),
+  n_samples_qc_pass = length(keep_samples),
+  n_samples_after_meta_complete = ncol(counts_f),
+  assignment_threshold_pct = min_assignment_pct,
+  analysis_profile = analysis_profile
+)
+
+readr::write_tsv(sample_filter_summary, file.path(out_root, "sample_filter_summary.tsv"))
+
+# Phenotype QC summary for retained samples
+phenotype_summary <- meta_aligned %>%
+  summarise(
+    n_samples = n(),
+    n_um = sum(sevemal == "Um", na.rm = TRUE),
+    n_sm = sum(sevemal == "Sm", na.rm = TRUE),
+    median_parasitemia = median(as.numeric(parasitemia), na.rm = TRUE),
+    q25_parasitemia = quantile(as.numeric(parasitemia), 0.25, na.rm = TRUE),
+    q75_parasitemia = quantile(as.numeric(parasitemia), 0.75, na.rm = TRUE),
+    min_parasitemia = min(as.numeric(parasitemia), na.rm = TRUE),
+    max_parasitemia = max(as.numeric(parasitemia), na.rm = TRUE)
+  )
+
+parasitemia_by_group <- meta_aligned %>%
+  group_by(sevemal) %>%
+  summarise(
+    n_samples = n(),
+    median_parasitemia = median(as.numeric(parasitemia), na.rm = TRUE),
+    q25_parasitemia = quantile(as.numeric(parasitemia), 0.25, na.rm = TRUE),
+    q75_parasitemia = quantile(as.numeric(parasitemia), 0.75, na.rm = TRUE),
+    min_parasitemia = min(as.numeric(parasitemia), na.rm = TRUE),
+    max_parasitemia = max(as.numeric(parasitemia), na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_tsv(phenotype_summary, file.path(out_root, "phenotype_summary.tsv"))
+readr::write_tsv(parasitemia_by_group, file.path(out_root, "parasitemia_by_group.tsv"))
+
+parasitemia_plot <- meta_aligned %>%
+  mutate(
+    sevemal = label_severity(sevemal),
+    log10_parasitemia = log10(as.numeric(parasitemia) + 1)
+  ) %>%
+  ggplot(aes(x = sevemal, y = log10_parasitemia, fill = sevemal)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.7, width = 0.6) +
+  geom_jitter(width = 0.15, height = 0, alpha = 0.5, size = 1.2) +
+  scale_fill_manual(name = "Severity", values = severity_fill_values) +
+  labs(
+    x = NULL,
+    y = "log10(parasitemia + 1)"
+  ) +
+  pub_theme +
+  theme(legend.position = "none")
+
+ggsave(file.path(out_root, "parasitemia_by_severity.png"), parasitemia_plot, width = 6, height = 4.5, dpi = 300)
+
+sample_filter_summary
+assignment_threshold_comparison
+phenotype_summary
+parasitemia_by_group
+```
+
+## 2) Build base analysis object
+
+```{r ruv-step, eval=run_pipeline}
+# Build SummarizedExperiment
+se <- SummarizedExperiment(
+  assays = list(counts = counts_f),
+  colData = DataFrame(meta_aligned %>% column_to_rownames("sample_col"))
+)
+
+# Model-aware expression filter (fallback to legacy CPM rule)
+meta_filter <- as.data.frame(colData(se))
+meta_filter$batch <- droplevels(factor(meta_filter$batch))
+meta_filter$sex <- droplevels(factor(meta_filter$sex))
+meta_filter$age <- as.numeric(meta_filter$age)
+
+has_var_filter <- function(x) length(unique(x[!is.na(x)])) > 1
+filter_terms <- character(0)
+if (nlevels(meta_filter$batch) > 1) filter_terms <- c(filter_terms, "batch")
+if (nlevels(meta_filter$sex) > 1) filter_terms <- c(filter_terms, "sex")
+if (has_var_filter(meta_filter$age)) filter_terms <- c(filter_terms, "scale(age)")
+
+if (use_filterByExpr && length(filter_terms) > 0) {
+  design_filter <- model.matrix(reformulate(filter_terms), data = meta_filter)
+  keep_expr <- edgeR::filterByExpr(edgeR::DGEList(counts = assay(se)), design = design_filter)
+} else {
+  keep_expr <- edgeR::cpm(edgeR::DGEList(counts = assay(se))) %>%
+    { rowSums(. > 1) >= 10 }
+}
+se <- se[keep_expr, ]
+
+saveRDS(se, file.path(out_root, "se_after_qc.rds"))
+```
+
+## 3) Minimal PCA QC (pre-correction)
+
+```{r minimal-pca, eval=run_pipeline}
+# Pre-correction PCA on logCPM
+logcpm_raw <- edgeR::cpm(edgeR::DGEList(counts = assay(se)), log = TRUE, prior.count = 1)
+pca_raw <- prcomp(t(logcpm_raw))
+percent_var_raw <- 100 * (pca_raw$sdev^2 / sum(pca_raw$sdev^2))
+
+pca_raw_df <- tibble(
+  sample = rownames(pca_raw$x),
+  PC1 = pca_raw$x[, 1],
+  PC2 = pca_raw$x[, 2]
+) %>%
+  left_join(as.data.frame(colData(se)) %>% rownames_to_column("sample"), by = "sample") %>%
+  mutate(sevemal = label_severity(sevemal))
+
+p1 <- ggplot(pca_raw_df, aes(PC1, PC2, color = sevemal)) +
+  geom_point(size = 2) +
+  scale_color_manual(name = "Severity", values = severity_colour_values) +
+  labs(
+    x = sprintf("PC1 (%.1f%%)", percent_var_raw[1]),
+    y = sprintf("PC2 (%.1f%%)", percent_var_raw[2])
+  ) +
+  pub_theme
+
+ggsave(file.path(out_root, "pca_pre_correction.png"), p1, width = 6, height = 5, dpi = 300)
+```
+
+## 4) DE runner (3 tools + consensus)
+
+```{r de-runner}
+run_de_suite <- function(se_in, outcome = c("severity", "parasitemia"),
+                         out_dir,
+                         padj_cut = 0.05,
+                         lfc_cut = 1) {
+
+  outcome <- match.arg(outcome)
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+  counts <- round(assay(se_in))
+  meta <- as.data.frame(colData(se_in))
+
+  required_common <- c("batch", "sex", "age")
+  missing_common <- setdiff(required_common, colnames(meta))
+  if (length(missing_common) > 0) {
+    stop("Missing required metadata columns: ", paste(missing_common, collapse = ", "))
+  }
+
+  if (outcome == "severity") {
+    if (!"sevemal" %in% colnames(meta)) stop("Missing required metadata column for severity model: sevemal")
+    keep_idx <- which(complete.cases(meta[, c(required_common, "sevemal")]))
+  } else {
+    if (!"parasitemia" %in% colnames(meta)) stop("Missing required metadata column for parasitemia model: parasitemia")
+    keep_idx <- which(complete.cases(meta[, c(required_common, "parasitemia")]))
+  }
+
+  meta <- meta[keep_idx, , drop = FALSE]
+  counts <- counts[, rownames(meta), drop = FALSE]
+
+  meta$batch <- droplevels(factor(meta$batch))
+  meta$sex <- droplevels(factor(meta$sex))
+  meta$age <- as.numeric(meta$age)
+  meta$age_z <- as.numeric(scale(meta$age))
+
+  has_variation <- function(x) {
+    length(unique(x[!is.na(x)])) > 1
+  }
+
+  informative_terms <- character(0)
+  if (nlevels(meta$batch) > 1) informative_terms <- c(informative_terms, "batch")
+  if (nlevels(meta$sex) > 1) informative_terms <- c(informative_terms, "sex")
+  if (has_variation(meta$age_z)) informative_terms <- c(informative_terms, "age_z")
+
+  # Set model terms and outcome-specific RUV design
+  if (outcome == "severity") {
+    meta$group <- droplevels(label_severity_model(meta$sevemal))
+    if (nlevels(meta$group) < 2) {
+      stop("Severity model requires at least two severity groups after filtering.")
+    }
+    outcome_term <- "group"
+  } else {
+    meta$log10_parasitemia <- log10(as.numeric(meta$parasitemia) + 1)
+    meta$log10_parasitemia_z <- as.numeric(scale(meta$log10_parasitemia))
+    if (!has_variation(meta$log10_parasitemia_z)) {
+      stop("Parasitemia model requires variable parasitemia values after filtering.")
+    }
+    outcome_term <- "log10_parasitemia_z"
+  }
+
+  design_ruv_terms <- c(informative_terms, outcome_term)
+  design_ruv <- model.matrix(reformulate(design_ruv_terms), data = meta)
+
+  # ---------------- RUVr (estimated separately per outcome) ----------------
+  pheno <- AnnotatedDataFrame(meta)
+  ruv_set <- EDASeq::newSeqExpressionSet(counts = as.matrix(counts), phenoData = pheno)
+
+  dge_ruv <- edgeR::DGEList(counts = EDASeq::counts(ruv_set))
+  dge_ruv <- edgeR::calcNormFactors(dge_ruv)
+  dge_ruv <- edgeR::estimateDisp(dge_ruv, design_ruv)
+  fit_ruv <- edgeR::glmFit(dge_ruv, design_ruv)
+  resid_ruv <- residuals(fit_ruv, type = "deviance")
+
+  # Some sessions/designs return NULL deviance residuals for DGEGLM.
+  # Fall back to limma residuals on logCPM so RUVr always gets a matrix.
+  if (is.null(resid_ruv)) {
+    logcpm_for_ruv <- edgeR::cpm(dge_ruv, log = TRUE, prior.count = 1)
+    fit_lm_ruv <- limma::lmFit(logcpm_for_ruv, design_ruv)
+    resid_ruv <- fit_lm_ruv$residuals
+  }
+
+  if (is.null(resid_ruv) || !is.matrix(resid_ruv)) {
+    warning("Could not compute residual matrix for RUVr; setting W_1 = 0 for all samples.")
+    meta$W_1 <- 0
+  } else {
+    ruv_set <- RUVSeq::RUVr(ruv_set, cIdx = rownames(ruv_set), k = ruv_k, residuals = resid_ruv)
+    meta$W_1 <- Biobase::pData(ruv_set)$W_1
+  }
+
+  if (has_variation(meta$W_1)) {
+    meta$W_1_z <- as.numeric(scale(meta$W_1))
+  }
+  de_terms <- c(informative_terms, if (has_variation(meta$W_1)) "W_1_z", outcome_term)
+  deseq_formula <- reformulate(de_terms)
+
+  # Outcome-specific PCA pre/post correction
+  logcpm_raw <- edgeR::cpm(edgeR::DGEList(counts = counts), log = TRUE, prior.count = 1)
+  pca_raw <- prcomp(t(logcpm_raw))
+  percent_var_raw <- 100 * (pca_raw$sdev^2 / sum(pca_raw$sdev^2))
+  pca_raw_df <- tibble(sample = rownames(pca_raw$x), PC1 = pca_raw$x[, 1], PC2 = pca_raw$x[, 2]) %>%
+    left_join(tibble(sample = rownames(meta), sevemal = meta$sevemal, batch = meta$batch), by = "sample") %>%
+    mutate(sevemal = label_severity(sevemal))
+
+  covariates_for_pca <- cbind(
+    if (has_variation(meta$W_1)) meta$W_1_z,
+    if (has_variation(meta$age_z)) meta$age_z
+  )
+  if (is.null(dim(covariates_for_pca))) {
+    covariates_for_pca <- matrix(covariates_for_pca, ncol = 1)
+  }
+  if (length(covariates_for_pca) == 0) {
+    covariates_for_pca <- NULL
+  }
+
+  batch_for_pca <- if (nlevels(meta$batch) > 1) meta$batch else NULL
+
+  mat_corr <- limma::removeBatchEffect(logcpm_raw,
+                                       batch = batch_for_pca,
+                                       covariates = covariates_for_pca)
+  pca_corr <- prcomp(t(mat_corr))
+  percent_var_corr <- 100 * (pca_corr$sdev^2 / sum(pca_corr$sdev^2))
+  pca_corr_df <- tibble(sample = rownames(pca_corr$x), PC1 = pca_corr$x[, 1], PC2 = pca_corr$x[, 2]) %>%
+    left_join(tibble(sample = rownames(meta), sevemal = meta$sevemal, batch = meta$batch), by = "sample") %>%
+    mutate(sevemal = label_severity(sevemal))
+
+  p1 <- ggplot(pca_raw_df, aes(PC1, PC2, color = sevemal)) +
+    geom_point(size = 2) +
+    scale_color_manual(name = "Severity", values = severity_colour_values) +
+    labs(
+      x = sprintf("PC1 (%.1f%%)", percent_var_raw[1]),
+      y = sprintf("PC2 (%.1f%%)", percent_var_raw[2])
+    ) +
+    pub_theme
+  p2 <- ggplot(pca_corr_df, aes(PC1, PC2, color = sevemal)) +
+    geom_point(size = 2) +
+    scale_color_manual(name = "Severity", values = severity_colour_values) +
+    labs(
+      x = sprintf("PC1 (%.1f%%)", percent_var_corr[1]),
+      y = sprintf("PC2 (%.1f%%)", percent_var_corr[2])
+    ) +
+    pub_theme
+  ggsave(file.path(out_dir, paste0("pca_pre_post_", outcome, ".png")), p1 + p2, width = 12, height = 5, dpi = 300)
+
+  # ---------------- DESeq2 ----------------
+  dds <- DESeqDataSetFromMatrix(countData = counts, colData = meta, design = deseq_formula)
+  dds <- DESeq(dds)
+
+  if (outcome == "severity") {
+    coef_name_deseq <- grep("^group_", resultsNames(dds), value = TRUE)[1]
+  } else {
+    coef_name_deseq <- "log10_parasitemia_z"
+  }
+
+  res_deseq2 <- extract_deseq2(dds, coef_name = coef_name_deseq, gene_ids = rownames(counts))
+  readr::write_tsv(res_deseq2, file.path(out_dir, "deseq2_results_full.tsv"))
+
+  # ---------------- edgeR ----------------
+  design_edger <- model.matrix(reformulate(de_terms), data = meta)
+
+  dge <- edgeR::DGEList(counts = counts)
+  dge <- edgeR::calcNormFactors(dge)
+  dge <- edgeR::estimateDisp(dge, design_edger)
+  fit_edger <- edgeR::glmFit(dge, design_edger)
+
+  if (outcome == "severity") {
+    coef_edger <- grep("^group", colnames(design_edger), value = TRUE)[1]
+  } else {
+    coef_edger <- which(colnames(design_edger) == "log10_parasitemia_z")
+  }
+
+  res_edger <- extract_edger(fit_edger, coef_name_or_idx = coef_edger)
+  readr::write_tsv(res_edger, file.path(out_dir, "edgeR_results_full.tsv"))
+
+  # ---------------- voom-limma ----------------
+  v <- limma::voom(dge, design_edger, plot = FALSE)
+  fit_voom <- limma::lmFit(v, design_edger)
+  fit_voom <- limma::eBayes(fit_voom)
+
+  if (outcome == "severity") {
+    coef_voom <- grep("^group", colnames(design_edger), value = TRUE)[1]
+  } else {
+    coef_voom <- "log10_parasitemia_z"
+  }
+
+  res_voom <- extract_voom(fit_voom, coef_name_or_idx = coef_voom)
+  readr::write_tsv(res_voom, file.path(out_dir, "voom_results_full.tsv"))
+
+  # ---------------- Consensus overlap ----------------
+  overlap <- consensus_overlap(
+    deseq2_tbl = res_deseq2,
+    edger_tbl = res_edger,
+    voom_tbl = res_voom,
+    padj_cut = padj_cut,
+    lfc_cut = lfc_cut,
+    require_same_direction = consensus_require_same_direction
+  )
+
+  readr::write_tsv(overlap$sig_deseq2, file.path(out_dir, "significant_genes_deseq2.tsv"))
+  readr::write_tsv(overlap$sig_edger, file.path(out_dir, "significant_genes_edger.tsv"))
+  readr::write_tsv(overlap$sig_voom, file.path(out_dir, "significant_genes_voom.tsv"))
+  readr::write_tsv(overlap$overlap_all, file.path(out_dir, "significant_overlap_all_methods.tsv"))
+  readr::write_tsv(overlap$summary, file.path(out_dir, "significant_overlap_summary.tsv"))
+
+  overlap$summary
+}
+```
+
+## 5) Run severity and parasitemia versions
+
+```{r run-analyses, eval=run_pipeline}
+se <- readRDS(file.path(out_root, "se_after_qc.rds"))
+
+if ("severity" %in% outcomes_to_run) {
+  severity_summary <- run_de_suite(
+    se_in = se,
+    outcome = "severity",
+    out_dir = file.path(out_root, "severity"),
+    padj_cut = padj_cutoff,
+    lfc_cut = lfc_cutoff_severity
+  )
+  print(severity_summary)
+}
+
+if ("parasitemia" %in% outcomes_to_run) {
+  parasitemia_summary <- run_de_suite(
+    se_in = se,
+    outcome = "parasitemia",
+    out_dir = file.path(out_root, "parasitemia"),
+    padj_cut = padj_cutoff,
+    lfc_cut = lfc_cutoff_parasitemia
+  )
+  print(parasitemia_summary)
+}
+```
+
+## 6) Session info
+
+```{r session-info}
+sessionInfo()
+```

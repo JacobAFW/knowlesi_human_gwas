@@ -1,0 +1,356 @@
+---
+title: "Parasite IDC absolute-density GWAS — host genotype vs life-stage density (warpedLMM)"
+author: "Jacob Westaway"
+date: "2026-08"
+output: html_document
+---
+
+# Overview
+
+This Rmd **extends** the parasitaemia warpedLMM pipeline
+(`imputation_1000G_warpedLMM.Rmd`) to a new set of continuous outcomes: the
+**absolute density of each parasite intra-erythrocytic developmental cycle (IDC)
+life stage**, tested against host (human) genotype. It is a direct sibling of the
+severity sub-phenotype Rmd (`severity_subphenotype_gwas.Rmd`, Arm B) — same
+warpedLMM engine, same per-outcome phenotype-swap machinery — and reuses the
+per-MAF, post-QC genotype products (`hw_maf.{bed,bim,fam}` + `hw_maf_ld`) and the
+age/sex covariate file (`multi_column_covar.csv`) already on Gadi. It does **not**
+re-impute, re-merge, or re-filter to `hw_maf`.
+
+Arising from the Ernest walk-through (31 Jul 2026): test whether host genetic
+variation associates with parasite stage composition — sexual commitment
+(gametocyte density) above all, and the asexual maturation stages. Framed as a
+**hypothesis-generating** sub-scan (cf. the severity sub-phenotypes): effect size
++ direction, new-vs-overlapping against the main parasitaemia leads, locus-zooms —
+not significance claims.
+
+## The outcome: absolute density (why, and what it buys us)
+
+Scaden returns stage **proportions** that sum to 1 per sample — compositional
+data. Modelling a raw proportion is unsafe (closure: pushing one stage up
+mechanically pushes the others down, so a "hit" is unattributable). We break
+closure with an **external total**: microscopy parasitaemia.
+
+```
+stage_density  =  stage_proportion  x  total_parasitaemia   (parasites/uL)
+outcome fed to warpedLMM  =  log10(stage_density + 1)
+```
+
+Because parasitaemia is measured **independently** of the deconvolution, each
+stage's absolute abundance is a free (unconstrained) quantity — "gametocytes up"
+is now a genuine sexual-density increase, not "asexual stages down". Consequence
+for the model: **parasitaemia is NOT a covariate** (it is inside the outcome), so
+we reuse the `multi_column_covar.csv` (age/sex) file **verbatim**, exactly as the
+sub-phenotype Arm B does. warpedLMM then applies its non-parametric warp to the
+log-density (the same treatment the parent scan gives raw parasitaemia); a
+rank-based inverse-normal transform is available as a swap (see §2) if any
+outcome's distribution misbehaves.
+
+*P. knowlesi is largely asynchronous and does not sequester mature stages, so
+peripheral parasitaemia x stage-fraction is a reasonable per-stage circulating
+density — a caveat worth one line in the methods, and cleaner here than in
+falciparum.*
+
+## Reference choice — P. berghei primary, P. knowlesi as a sensitivity check
+
+Two Scaden reference builds exist (Malaria Cell Atlas): **P. berghei (PB)** —
+6 stages incl. gametocytes — and **P. knowlesi (PK)** — 3 asexual stages only.
+
+- **PB is the primary reference for every scanned outcome.** It is the
+  manuscript's main IDC model (Figure 2B/C), the only reference that yields
+  gametocytes (the whole sexual-commitment question), and keeps the six stages on
+  one coherent simplex. Chosen over P. falciparum in-text for its 24 h asexual
+  cycle and early gametocyte kinetics, closest to Pk.
+- **PK is an independent-reference sensitivity check on the asexual stages only.**
+  The two references disagree sharply on *absolute* asexual composition — PK calls
+  trophozoite dominant in 193/214 samples, PB calls ring dominant in 210/214
+  (9% dominant-stage agreement) — so PK proportions are **not spliced** into the
+  PB composition. But sample-to-sample **ranking** of ring and trophozoite is
+  preserved across references (Spearman rho ~0.80), so a PB asexual hit that
+  **replicates in direction** in PK is a genuine two-reference robustness result.
+  Schizont does NOT rank-replicate (rho ~0.29) → any schizont-specific signal is
+  flagged reference-unstable unless it holds in both.
+
+Outcomes scanned (columns of `idc_density_pheno.tsv` — density outcomes `<name>_dens_log`, plus the composition balance `sexasex_bal`):
+
+| Outcome | Reference | Role |
+|---|---|---|
+| `gam_total`  | PB | **Headline** — sexual / total-gametocyte density (sexual commitment). No zeros; CoV 0.40 → the "most variable, well-measured" stage (Ernest's focused pass). |
+| `gam_female` | PB | secondary sexual |
+| `gam_male`   | PB | secondary sexual |
+| `ring`       | PB | asexual (PB-primary) |
+| `troph`      | PB | asexual (PB-primary) |
+| `schizont`   | PB | asexual (PB-primary; report cautiously — see PK check) |
+| `ring_pk`    | PK | sensitivity — direction concordance vs `ring` |
+| `troph_pk`   | PK | sensitivity — direction concordance vs `troph` |
+| `schizont_pk`| PK | sensitivity — reference-unstable, contextual only |
+| `sexasex_bal`| PB | **Composition** — `log(sexual/asexual)` balance. Burden-free (parasitaemia cancels in the ratio) AND closure-free — the clean test of host genetics ↔ stage composition (sexual commitment). Age/sex covariates only. |
+
+`gametocyte_developing` is sparse (43% < 0.05) → folded into `gam_total`, not
+scanned alone. `asexual`-total density is omitted (≈ 0.77 x parasitaemia → nearly
+collinear with the main parasitaemia scan; individual asexual stages are the
+informative decomposition).
+
+Primary reporting tier **MAF ≥ 5%**; extend to 3%/1% only for supplementary
+symmetry (tiny discovery n — negligible low-MAF power).
+
+## CONFIRM BEFORE RUNNING
+
+1. **`hw_maf.{bed,bim,fam}` + `hw_maf_ld.*` exist** in each MAF dir of the
+   **warpedLMM** tree (`$WARP_BASE`, `$WARP_BASE/maf_03`, `$WARP_BASE/maf_01`).
+   The parent Rmd leaves `hw_maf` in place; if cleaned, re-run the parent's
+   per-MAF filtering block first (nothing above `hw_maf` changes).
+2. **`multi_column_covar.csv`** (FID/IID/age/sex) exists in `$WARP_BASE` from the
+   main parasitaemia warped run — reused verbatim (parasitaemia is NOT added).
+3. **studyid ↔ genotype-FAM mapping.** The pheno table is keyed on `studyid`
+   (e.g. `QEM225`); the genotype FAM is keyed on the full Axiom CEL string. §3
+   extracts studyid from the CEL exactly as `hb_covariate_sensitivity_warpedLMM.Rmd`
+   does (`str_remove(".*WES") |> str_remove(".CEL") |> str_remove(".*_")`), then
+   inner-joins — that join IS the sample subsetting (analysis n ≈ 158).
+
+---
+
+# 0. Environment (Gadi)
+
+```{bash,eval=F}
+module load bcftools/1.12
+module load java/jdk-8.40
+module load R/4.3.1
+export R_LIBS=$HOME/.local/lib/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+source /g/data/pq84/python-3.9.2/bin/activate
+
+PROJ="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array"
+WARP_BASE="/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"   # hw_maf{,_ld} + multi_column_covar.csv per MAF
+WARP_PY="/g/data/pq84/malaria/warpedLMM-py3"
+SCRIPTS="$PROJ/scripts_gadi"
+AXIOM_ANNO="$PROJ/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv"
+```
+
+# 1. Build the phenotype table, then upload
+
+`idc_density_pheno.tsv` is built locally by `build_idc_density_pheno.py` from the
+Scaden proportions (`drafts/idc_models/scaden_mean_proportions_{pb,pk}.txt`) and
+`Figures/Transcriptomics/full_meta_for_de.tsv`. One row per transcriptomic subject
+(`studyid`), with `<outcome>_dens_log` = log10(proportion x parasitaemia + 1) for
+each PB and PK outcome. See the script header for the full provenance.
+
+```{bash,eval=F}
+# rebuild locally if inputs change (run from the Human_GWAS project root)
+python3 build_idc_density_pheno.py     # -> idc_density_pheno.tsv
+
+# upload the pheno table to the warp tree
+scp idc_density_pheno.tsv <user>@gadi.nci.org.au:$WARP_BASE/
+scp annotate_warped.R     <user>@gadi.nci.org.au:$SCRIPTS/
+```
+
+---
+
+# 2. Config — which outcomes to scan (edit here)
+
+```{R,eval=F}
+# PB density (primary) + PK asexual density (sensitivity) + composition balance.
+PB_OUTCOMES  <- c("gam_total","gam_female","gam_male","ring","troph","schizont")
+PK_OUTCOMES  <- c("ring_pk","troph_pk","schizont_pk")         # sensitivity only
+BAL_OUTCOMES <- c("sexasex_bal")                              # composition: log(sexual/asexual), burden-free
+OUTCOMES     <- c(PB_OUTCOMES, PK_OUTCOMES, BAL_OUTCOMES)
+
+MAF_TIERS   <- c("maf_05")     # add "maf_03","maf_01" for supplementary symmetry
+USE_RINT    <- FALSE           # FALSE = feed log10-density, let warpedLMM warp (mirrors parent scan)
+                               # TRUE  = rank-inverse-normal transform each outcome before warpedLMM
+```
+
+---
+
+# 3. Build per-outcome clean fams from the uploaded pheno table
+
+One R pass, run once in the warp tree. For each MAF tier we read that tier's
+`hw_maf.fam` (the genotyped sample set), recover `studyid` from the CEL FID, join
+the pheno table, and emit — per outcome — a 3-column clean fam (FID/IID/value) over
+the non-missing intersection. A `stopifnot` guards that every outcome's samples are
+a subset of `hw_maf.fam` (the reuse-integrity check, as in the sibling Rmds).
+
+```{R,eval=F}
+library(tidyverse)
+# hardcoded (NOT Sys.getenv): a separately-launched R session does not inherit the
+# shell export from §0, so an env lookup returns "" and every path breaks.
+WARP_BASE    <- "/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+PB_OUTCOMES  <- c("gam_total","gam_female","gam_male","ring","troph","schizont")
+PK_OUTCOMES  <- c("ring_pk","troph_pk","schizont_pk")
+BAL_OUTCOMES <- c("sexasex_bal")
+OUTCOMES     <- c(PB_OUTCOMES, PK_OUTCOMES, BAL_OUTCOMES)
+MAF_TIERS    <- c("maf_05")
+USE_RINT    <- FALSE
+
+rint <- function(x) qnorm((rank(x, na.last = "keep") - 0.5) / sum(!is.na(x)))
+
+pheno <- read_tsv(file.path(WARP_BASE, "idc_density_pheno.tsv"), show_col_types = FALSE)
+
+build_for_maf <- function(maf) {
+  maf_dir <- if (maf == "maf_05") WARP_BASE else file.path(WARP_BASE, maf)
+  fam <- read.table(file.path(maf_dir, "hw_maf.fam")) %>% as_tibble()   # V1=FID(CEL) V2=IID
+  # recover studyid from the Axiom CEL string (identical to hb_covariate_sensitivity_warpedLMM.Rmd)
+  fam <- fam %>% mutate(studyid = str_remove(V1, ".*WES") %>%
+                                  str_remove(".CEL") %>%
+                                  str_remove(".*_"))
+  j <- fam %>% select(V1, V2, studyid) %>% left_join(pheno, by = "studyid")
+  pdir <- file.path(maf_dir, "idc"); dir.create(pdir, showWarnings = FALSE, recursive = TRUE)
+
+  for (out in OUTCOMES) {
+    col <- if (endsWith(out, "_bal")) out else paste0(out, "_dens_log")  # balances carry no _dens_log suffix
+    d <- j %>% mutate(V = suppressWarnings(as.numeric(.data[[col]])))
+    if (USE_RINT) d <- d %>% mutate(V = rint(V))
+    clean <- d %>% filter(!is.na(V)) %>% transmute(V1, V2, V)
+    write_tsv(clean, file.path(pdir, paste0(out, "_clean.fam")), col_names = FALSE)
+    stopifnot(all(clean$V1 %in% fam$V1))
+    message(sprintf("[%s %s] n(IDC-measured & genotyped)=%d", maf, out, nrow(clean)))
+  }
+}
+for (m in MAF_TIERS) build_for_maf(m)
+```
+
+---
+
+# 4 & 5. Recode + run warpedLMM per outcome (PBS)
+
+warpedLMM requires genotype + phenotype + covariate + k0 on the **identical**
+sample set, else it throws "operands could not be broadcast". So per outcome we
+intersect the clean-fam with the covariate file, rebuild the bed + k0 + matched
+phenotype + matched covariate on that shared set, then run. This is done by
+**`submit_idc_warped.pbs`** (mirrors `submit_subpheno_warped.pbs` v2) — submit it
+per MAF tier so that §0-§3 can be stepped through interactively, leaving the models
+to the scheduler. Body, for reference:
+
+```{bash,eval=F}
+# --- §4 align (pheno ∩ covar) + recode per outcome ---
+cd "$WARP_BASE"
+COVAR="$WARP_BASE/multi_column_covar.csv"
+for OUT in gam_total gam_female gam_male ring troph schizont ring_pk troph_pk schizont_pk; do
+  CLEAN="idc/${OUT}_clean.fam"
+  awk 'NR==FNR{c[$1"|"$2]=1; next} ($1"|"$2) in c' "$COVAR" "$CLEAN" > idc/${OUT}_clean_m.fam
+  awk 'NR==FNR{a[$1"|"$2]=$0; next} ($1"|"$2) in a {print a[$1"|"$2]}' "$COVAR" idc/${OUT}_clean_m.fam > idc/${OUT}_covar_m.csv
+  awk '{print $1, $2}' idc/${OUT}_clean_m.fam > idc/${OUT}_keep.txt
+  plink --bfile hw_maf --keep idc/${OUT}_keep.txt --make-bed --out idc/${OUT}
+  plink --bfile idc/${OUT} --indep-pairwise 50 5 0.5 --out idc/${OUT}_ld
+  plink --bfile idc/${OUT} --exclude idc/${OUT}_ld.prune.out --make-bed --out idc/${OUT}_ld
+done
+
+# --- §5 run warpedLMM per outcome (pheno/covar/bed/k0 all share the matched set) ---
+cd "$WARP_PY"
+for OUT in gam_total gam_female gam_male ring troph schizont ring_pk troph_pk schizont_pk; do
+  mkdir -p $WARP_BASE/idc/${OUT}_out
+  python3 -m warpedlmm \
+    $WARP_BASE/idc/${OUT}.bed \
+    $WARP_BASE/idc/${OUT}_clean_m.fam \
+    --covariates $WARP_BASE/idc/${OUT}_covar_m.csv \
+    --k0-snp-file $WARP_BASE/idc/${OUT}_ld.bed \
+    --output_directory $WARP_BASE/idc/${OUT}_out \
+    --save --random_restarts 5
+done
+```
+
+---
+
+# 6. Plot + annotate (per MAF)
+
+Run the warped plotter once per MAF dir (auto-discovers `gwas_results.feather`
+under `idc/*_out/`), then the position-based annotation block from
+`imputation_1000G_warpedLMM.Rmd` §Annotation with `model_dirs` pointed at the
+`idc/*_out` dirs → `full_annotation.tsv` per outcome (columns
+`lead_snp is_imputed Chr ChrPos Dist PValue Beta SE warped Threshold Pos gene_name rsID label`).
+
+```{bash,eval=F}
+# The plotter discovers gwas_results.feather RECURSIVELY FROM THE CURRENT DIRECTORY
+# and writes manhattan_/qq_/lambda_/sig_snps_/sug_snps_ back into each *_out/. Run it
+# from $WARP_BASE/idc so discovery is scoped to the nine IDC feathers ONLY — running
+# from $WARP_BASE would also sweep the parasitaemia / HB / subpheno feathers elsewhere
+# in the tree. ($WARP_BASE + $SCRIPTS must be set in the shell, from §0. For maf_03 /
+# maf_01 use $WARP_BASE/maf_XX/idc instead.)
+cd "$WARP_BASE/idc"
+Rscript $SCRIPTS/gwas_plots_warped_updated_framework.R
+
+# then annotate — the standalone warped annotator auto-discovers idc/*_out and writes
+# full_annotation.tsv per outcome (Chr:Pos -> Axiom gene), same columns as the main scan:
+#   cd "$WARP_BASE/idc" && Rscript $SCRIPTS/annotate_warped.R
+```
+
+Pull the small `full_annotation.tsv` per outcome back to
+`drafts/idc_models/gwas_out/<outcome>/` for the local comparison.
+
+---
+
+# 7. New-vs-overlapping + PK sensitivity concordance (local)
+
+Two products, both discovery-framed (no significance verdicts):
+
+**(a) New-vs-overlapping** — join each outcome's hit table to the main
+**parasitaemia** warped leads (`Figures/1000g_para/.../full_annotation.tsv`) on
+`Chr:ChrPos` and classify each hit as overlapping the main scan or new. One
+workbook, one sheet per outcome.
+
+**(b) Two-reference concordance** — for each asexual stage, join the PB hit table
+to its PK sibling (`ring` vs `ring_pk`, `troph` vs `troph_pk`, `schizont` vs
+`schizont_pk`) on `Chr:ChrPos` and report **sign agreement of Beta** at shared
+leads. A PB asexual lead that replicates in direction in PK is the robustness win;
+schizont concordance is contextual (reference-unstable).
+
+```{R,eval=F}
+library(tidyverse)
+MAIN <- "Figures/1000g_para/full_annotation.tsv"      # main parasitaemia warped leads (confirm exact path)
+OUT  <- "drafts/idc_models/gwas_out"
+PB_OUTCOMES <- c("gam_total","gam_female","gam_male","ring","troph","schizont")
+
+read_hits <- function(o) {
+  f <- file.path(OUT, o, "full_annotation.tsv")
+  if (!file.exists(f)) return(NULL)
+  read_tsv(f, show_col_types = FALSE) %>% distinct(Chr, ChrPos, .keep_all = TRUE) %>%
+    transmute(outcome = o, Chr, ChrPos, gene = label, P = PValue, Beta, warped, Threshold)
+}
+main <- read_tsv(MAIN, show_col_types = FALSE) %>% distinct(Chr, ChrPos, .keep_all = TRUE) %>%
+  transmute(Chr, ChrPos, main_gene = label, main_P = PValue)
+
+# (a) new vs overlapping
+bind_rows(lapply(PB_OUTCOMES, read_hits)) %>%
+  left_join(main, by = c("Chr","ChrPos")) %>%
+  mutate(status = if_else(is.na(main_P), "new", "overlapping")) %>%
+  arrange(outcome, P) %>%
+  write_tsv(file.path(OUT, "idc_density_hits_new_vs_overlap.tsv"))
+
+# (b) PB vs PK asexual direction concordance
+concord <- function(stg) {
+  pb <- read_hits(stg); pk <- read_hits(paste0(stg, "_pk"))
+  if (is.null(pb) || is.null(pk)) return(NULL)
+  inner_join(pb, pk, by = c("Chr","ChrPos"), suffix = c("_pb","_pk")) %>%
+    transmute(stage = stg, Chr, ChrPos, gene = gene_pb,
+              Beta_pb, Beta_pk, sign_agree = sign(Beta_pb) == sign(Beta_pk),
+              P_pb, P_pk)
+}
+bind_rows(lapply(c("ring","troph","schizont"), concord)) %>%
+  write_tsv(file.path(OUT, "idc_asexual_PB_vs_PK_concordance.tsv"))
+```
+
+---
+
+# 8. Downstream (per Ernest)
+
+- **`gam_total` focused pass** — the headline sexual-commitment outcome. Locus-zoom
+  small-multiples around each main parasitaemia lead, and around any suggestive
+  `gam_total` lead, showing effect + direction even where non-significant.
+- **Locus-zooms** for the asexual stages restricted to +/-250 kb of each main lead,
+  PB and PK side-by-side to visualise the two-reference concordance.
+- **Supplementary note** (methods sentence + outcome/reference table + n per
+  outcome), mirroring `HB_carrier_sensitivity_note.md`.
+- **Phase 2 (Ernest, parked):** parasite-genome imputation of stage composition to
+  extend beyond the directly-measured subset — not for this first pass.
+
+# Notes / open items
+- Confirm the exact main-parasitaemia annotation path in §7 (`Figures/1000g_para/...`).
+- warpedLMM warps the log-density (parallels the parent scan feeding raw
+  parasitaemia). Flip `USE_RINT <- TRUE` if any outcome's marginal is pathological.
+- Analysis n ≈ 158 (IDC-measured ∩ genotyped), trimmed slightly per outcome by the
+  pheno ∩ covar (age/sex-complete) intersection in §4. Report per-outcome n from
+  the §3 messages / the matched clean fams.
+- Parasitaemia used for densities is the microscopy value in
+  `full_meta_for_de.tsv` (contemporaneous with the RNA draw), consistent with the
+  main warped trait.

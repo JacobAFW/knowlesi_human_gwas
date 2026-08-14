@@ -23,7 +23,7 @@ Best practices genotyping workflow
 cd /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array
 
 module load R/4.3.1 
-export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
 export PATH=$PATH:/g/data/pq84/malaria/bin/apt_2.11.8_linux_64_x86_binaries/bin
 OUTDIR="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir"
 AXIOM_LIB_PATH="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data"

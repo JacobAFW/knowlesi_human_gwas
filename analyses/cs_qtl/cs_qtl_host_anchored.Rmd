@@ -37,13 +37,13 @@ mkdir -p $CSQTL_DIR
 cd $CSQTL_DIR
 
 # ---- Local smoke paths (n = 50 test cohort) — uncomment for local run ---
-# HOST_DATA_DIR=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs
+# HOST_DATA_DIR=/path/to/Human_GWAS/cs_qtl_local/inputs
 # HOST_BED_PREFIX=$HOST_DATA_DIR/host_subset
-# PARASITE_DATA_DIR=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs
+# PARASITE_DATA_DIR=/path/to/Human_GWAS/cs_qtl_local/inputs
 # PARASITE_BED_PREFIX=$PARASITE_DATA_DIR/parasite_subset
-# METADATA_FILE=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs/cs_qtl_metadata_foundation.tsv
-# HOST_HITS=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs/host_gwas_hits.tsv
-# CSQTL_DIR=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/drafts/cs_qtl_v2/local_test/host_anchored
+# METADATA_FILE=/path/to/Human_GWAS/cs_qtl_local/inputs/cs_qtl_metadata_foundation.tsv
+# HOST_HITS=/path/to/Human_GWAS/cs_qtl_local/inputs/host_gwas_hits.tsv
+# CSQTL_DIR=/path/to/Human_GWAS/drafts/cs_qtl_v2/local_test/host_anchored
 ```
 
 # §1 Sample harmonisation — paired host/parasite, n = 143
@@ -113,7 +113,7 @@ PLINK `--clump`. Clump params for host (human genome scale):
 > **TODO** — three-step prune then write `host_anchor_lead_snps.txt`
 > (one SNP ID per line) and use PLINK `--extract` to pull genotypes.
 
-> ⚠️ **FLAG — host SNP ID matching to .bim**
+> **FLAG — host SNP ID matching to .bim**
 >
 > The host `.bim` is mixed-format: some entries are rsIDs (`rs11264173`),
 > some are positional with allele suffix (`1:69724936:C:A`).

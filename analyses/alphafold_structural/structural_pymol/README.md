@@ -1,7 +1,7 @@
 # Structural analysis — run via the vvg-box (PyMOL + biopython + foldseek)
 
 All tools live inside the vvg-box (vivaxGEN box); nothing installed system-wide.
-Intended to be run by Claude Code on the Mac, which can troubleshoot install/API hiccups live.
+Intended to be run interactively on macOS, so install/API issues can be resolved as they arise.
 
 ## Order of operations
 
@@ -12,7 +12,7 @@ Intended to be run by Claude Code on the Mac, which can troubleshoot install/API
 
 2. **Activate the box** for any later run:
    ```
-   source /Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/vvg-box/bin/activate
+   source /path/to/Human_GWAS/vvg-box/bin/activate
    ```
 
 3. **NLRP3 quantitative interface analysis** (the numbers for the text):

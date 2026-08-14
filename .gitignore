@@ -80,3 +80,6 @@ Thumbs.db
 !*.yaml
 !*.yml
 !config/**
+
+# FUSE mount artefacts
+.fuse_hidden*

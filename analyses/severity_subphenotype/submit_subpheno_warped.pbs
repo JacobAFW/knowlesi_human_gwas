@@ -1,0 +1,70 @@
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N subpheno_warped
+#PBS -j oe
+#PBS -m ae
+#PBS -M <email>
+#PBS -l walltime=48:00:00,mem=80GB,ncpus=10,jobfs=5GB
+#PBS -l storage=gdata/pq84+scratch/pq84
+
+# ============================================================================
+# Arm B — severity sub-phenotype warpedLMM (continuous surrogate labs)
+# FIX (v2): warpedLMM needs genotypes + phenotype + covariates + k0 on the
+# IDENTICAL sample set. The reused multi_column_covar.csv doesn't cover a few
+# of each lab's samples (no age/sex), which made K0 (full N) mismatch the
+# pheno-covar intersection -> "operands could not be broadcast" ValueError.
+# So per lab we intersect the phenotype set with the covariate file, then
+# rebuild bed + k0 + matched phenotype + matched covariate on that shared set.
+# ============================================================================
+
+module load bcftools/1.12
+module load java/jdk-8.40
+module load R/4.3.1
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+source /g/data/pq84/python-3.9.2/bin/activate
+
+WARP_BASE="/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+WARP_PY="/g/data/pq84/malaria/warpedLMM-py3"
+COVAR="$WARP_BASE/multi_column_covar.csv"      # FID IID age sex (parent covar file)
+
+LABS="hb creatinine bilirubin bicarbonate platelets"
+
+# --- §4 recode per lab, aligned to the covariate-complete sample set ---
+cd "$WARP_BASE" || exit 1
+for LAB in $LABS; do
+  echo "=======================  [Arm B align+recode] $LAB  ======================="
+  CLEAN="subpheno/${LAB}_clean.fam"            # FID IID value  (from §3)
+
+  # matched phenotype = clean-fam rows whose sample is ALSO in the covariate file
+  awk 'NR==FNR{c[$1"|"$2]=1; next} ($1"|"$2) in c' "$COVAR" "$CLEAN" > subpheno/${LAB}_clean_m.fam
+  # matched covariate = covar rows in the SAME order as the matched phenotype
+  awk 'NR==FNR{a[$1"|"$2]=$0; next} ($1"|"$2) in a {print a[$1"|"$2]}' "$COVAR" subpheno/${LAB}_clean_m.fam > subpheno/${LAB}_covar_m.csv
+  # keep list (FID IID) for plink
+  awk '{print $1, $2}' subpheno/${LAB}_clean_m.fam > subpheno/${LAB}_keep.txt
+
+  echo "  samples: clean=$(wc -l < "$CLEAN")  covar-matched=$(wc -l < subpheno/${LAB}_clean_m.fam)"
+
+  # recode genotypes + k0 to exactly the matched (keep) set
+  plink --bfile hw_maf --keep subpheno/${LAB}_keep.txt --make-bed --out subpheno/${LAB}
+  plink --bfile subpheno/${LAB} --indep-pairwise 50 5 0.5 --out subpheno/${LAB}_ld
+  plink --bfile subpheno/${LAB} --exclude subpheno/${LAB}_ld.prune.out --make-bed --out subpheno/${LAB}_ld
+done
+
+# --- §5 run warpedLMM per lab (pheno/covar/bed/k0 all share the matched set) ---
+cd "$WARP_PY" || exit 1
+for LAB in $LABS; do
+  echo "=======================  [Arm B warpedLMM] $LAB  ======================="
+  mkdir -p "$WARP_BASE/subpheno/${LAB}_out"
+  python3 -m warpedlmm \
+    $WARP_BASE/subpheno/${LAB}.bed \
+    $WARP_BASE/subpheno/${LAB}_clean_m.fam \
+    --covariates $WARP_BASE/subpheno/${LAB}_covar_m.csv \
+    --k0-snp-file $WARP_BASE/subpheno/${LAB}_ld.bed \
+    --output_directory $WARP_BASE/subpheno/${LAB}_out \
+    --save --random_restarts 5
+done
+
+echo "Arm B warpedLMM complete. Per-lab gwas_results.feather in $WARP_BASE/subpheno/<lab>_out/"

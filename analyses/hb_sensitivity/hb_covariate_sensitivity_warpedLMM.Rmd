@@ -1,0 +1,481 @@
+---
+title: "HB carrier-flag covariate sensitivity — parasitemia warpedLMM"
+author: "Jacob Westaway"
+date: "2026-07"
+output: html_document
+---
+
+# Overview
+
+This Rmd **extends** `imputation_1000G_warpedLMM.Rmd` (the parasitemia /
+warpedLMM arm). It does **not** re-impute, re-merge, re-filter, or re-run the
+`basic` / `covar` / `hba` models — those stay exactly as they are. It reuses the
+existing per-MAF `warpedLMM_hba*` genotype products (same samples/SNPs/k0 as the
+published `hba` model) and adds a nested series of **haemoglobinopathy carrier-flag** covariate
+models, in response to Matt G's request to adjust for *all* the HB genotypes
+rather than the −3.7 marker (`hba37`) alone.
+
+## What's new here vs the original `hba` model
+
+The original `hba` model entered `hba37` as an **ordinal** covariate (raw
+2/3/4/5 passed to `--covariates`). This extension instead builds **binary
+carrier flags**, and runs three nested models of increasing breadth:
+
+| Model dir | Covariate (+ age, sex) | Carrier = 1 when… |
+|---|---|---|
+| `hba37bin` | −3.7 carrier | `hba37` ∈ {2, 3} |
+| `allhba`   | any α-globin carrier | `hba37` ∈ {2,3} **or** `hba42` ∈ {2,3} **or** `hbacs` ∈ {HET, VAR} |
+| `allhb`    | any haemoglobinopathy carrier | `allhba` **or** HbE dosage ≥ 1 |
+
+Design choices (agreed 2026-07):
+
+1. **Binary carrier flags**, not ordinal — so the three models form a clean
+   nested series (`hba37bin` ⊂ `allhba` ⊂ `allhb`) that differs only in *which
+   loci* define carrier status, never in covariate *form*.
+2. **One shared sample set** = the existing `hba37`-typed subset (non-Control,
+   complete age/sex). All three models use the *same* exclusion list, so **N is
+   identical across the trio** — differences are attributable purely to the
+   carrier definition, never to power. (`hba37` is ~97% typed in this cohort,
+   so this set is essentially the published `hba`-model set.)
+3. **Untyped-at-a-secondary-marker → treated as reference.** Because `hba42`
+   and `hbacs` are near-monomorphic here (≈15 and ≈5 non-normal calls), a
+   sample untyped at those markers but typed at `hba37` is scored non-carrier
+   for them. Misclassification cost is negligible; the alternative (require all
+   three typed) drops N ~32% and reintroduces the N-loss confound.
+4. **All three MAF tiers (5/3/1)** to match the original `hba` run and keep the
+   supplementary tables symmetric; MAF≥5% remains the primary reporting tier.
+
+## CONFIRM BEFORE RUNNING — carrier legend
+
+The carrier levels below encode the assumed reading of the genotyping legend:
+`hba37`/`hba42` coded 4 = normal, 3 = het deletion, 2 = homozygous deletion,
+5 = triplication → **carrier = {2, 3}**, triplication (5) treated as
+non-carrier. **Verify against the genotyping key before submitting.** If the
+legend differs, edit the three `*_CARRIER_LEVELS` vectors in the R chunk below
+— nothing else changes.
+
+## SCOPE GATE — HbE / `allhb`
+
+The `allhb` model needs the HbE (rs33950507) genotype, extracted from the study's
+own Axiom array (probe `AX-96113243`, `hg` pre-MAF fileset — see
+`hbe_extraction_for_mattG.Rmd`). Provenance is clean (it is cohort-internal data),
+and used here **only as a nuisance covariate** it does not report an HbE
+effect. Still, confirm with Matt that HbE-as-covariate doesn't tread on his HB
+paper before running `allhb`. `hba37bin` and `allhba` have no such dependency —
+run those first; `allhb` is a one-column add once Matt's clear.
+
+---
+
+# 0. Environment (Gadi)
+
+Identical to `imputation_1000G_warpedLMM.Rmd`. Reproduced so this Rmd is
+self-contained.
+
+```{bash,eval=F}
+module load bcftools/1.12
+module load java/jdk-8.40
+module load R/4.3.1
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+source /g/data/pq84/python-3.9.2/bin/activate
+
+# Same paths as the parent Rmd
+WARP_BASE="/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+WARP_PY="/g/data/pq84/malaria/warpedLMM-py3"
+GWAS_META="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata.tsv"
+HBA_META="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata_hba.tsv"
+AXIOM_ANNO="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data"
+
+# Pre-MAF fileset that still contains the HbE probe (for the allhb model only)
+HG_FILESET="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/hg"   # <-- CONFIRM path (from hbe_extraction_for_mattG.Rmd)
+
+cd $WARP_BASE
+```
+
+**Prerequisite (reuse, not re-filter):** this Rmd consumes the *existing*
+`hba`-model genotype products in each `maf_*` dir —
+`warpedLMM_hba.{bed,bim,fam}`, `warpedLMM_hba_clean.fam`, `warpedLMM_hba_ld.bed`,
+and `multi_column_covar_hba_subset.csv`. These are already present on Gadi (the
+intermediate `hw_maf.*` files having been cleaned away is fine — they are not
+needed). Only if the `warpedLMM_hba*` products were themselves deleted would require
+re-running the parent Rmd's per-MAF filtering + `--- HBA ---` recode to rebuild them
+(see §3). Confirm the three `warpedLMM_hba*` files exist in `maf_03` and `maf_01`
+as well as `maf_05`.
+
+---
+
+# 1. (allhb only) Extract HbE dosage — GATED on Matt sign-off
+
+Skip this section if running only `hba37bin` + `allhba`. Mirrors
+`hbe_extraction_for_mattG.Rmd` §2–3. Produces `hbe_dosage.raw` in `$WARP_BASE`.
+
+```{bash,eval=F}
+cd $WARP_BASE
+# Sanity: probe present?
+awk '$2=="AX-96113243"' ${HG_FILESET}.bim
+# Per-sample dosage (0 = AA, 1 = AE, 2 = EE); allele T = HbE-E
+plink --bfile $HG_FILESET --snp AX-96113243 --recode A --out hbe_dosage
+wc -l hbe_dosage.raw   # expect header + 2177 samples
+```
+
+---
+
+# 2. Build the carrier covariate files (once; MAF-independent)
+
+**Key point (reuse, don't re-filter).** The three carrier models run on the
+*exact* sample set of the existing `hba` model — the hba37-typed, non-Control,
+complete-covariate subset — because that is precisely what the original
+`hba_exclude` logic produced. So the genotype inputs already exist on Gadi as
+`warpedLMM_hba.{bed,bim,fam}`, `warpedLMM_hba_clean.fam` (FID/IID/parasitemia),
+and `warpedLMM_hba_ld.bed` (the k0 set). We do **not** regenerate `hw_maf` or
+re-run any plink filtering — §3 is gone. The only thing that changes vs the
+published `hba` model is the covariate *column*.
+
+We therefore build the covariate files directly from the existing
+`multi_column_covar_hba_subset.csv` (FID/IID/age/sex/hba37 — same samples, same
+age/sex coding as the published model), replacing/extending its `hba37` column
+with carrier flags. `hba42`/`hbacs` (and optionally HbE) are joined on from the
+HBA metadata. Run from `$WARP_BASE`. One set of covariate files serves all three
+MAF tiers (warpedLMM keys covariates by FID/IID; the hba-subset samples are
+identical across tiers).
+
+Outputs (written to `$WARP_BASE`):
+ - `multi_column_covar_hba37bin.csv`  — FID / IID / age / sex / carrier
+ - `multi_column_covar_allhba.csv`
+ - `multi_column_covar_allhb.csv`     — (only if HbE extracted)
+
+```{R,eval=F}
+library(tidyverse)
+
+# ------------------------------------------------------------------ #
+#  CARRIER LEGEND — verify against the genotyping key before running  #
+# ------------------------------------------------------------------ #
+HBA37_CARRIER_LEVELS <- c("2", "3")      # -3.7: 2=hom del, 3=het del (4=normal, 5=triplication)
+HBA42_CARRIER_LEVELS <- c("2", "3")      # -4.2: same convention
+HBACS_CARRIER_LEVELS <- c("HET", "VAR")  # Constant Spring: HET/VAR carriers (REF=normal)
+INCLUDE_HBE          <- FALSE            # set TRUE only after Matt confirms + §1 has been run
+# ------------------------------------------------------------------ #
+
+# hba42 / hbacs from the HBA metadata (hba37 comes from the existing covar file)
+hba_meta <- read_tsv("/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/outdir/analyses/gwas_metadata_hba.tsv") %>%
+	select(Sample, hba42, hbacs)
+
+# Reuse the published hba covariate file: FID/IID/age/sex/hba37, one row per
+# sample in the existing warpedLMM_hba bed. Sample set + age/sex are inherited
+# verbatim, so the covariate rows are guaranteed to match warpedLMM_hba*.
+base <- read_tsv("maf_05/multi_column_covar_hba_subset.csv",
+				 col_names = c("V1", "V2", "age", "sex", "hba37")) %>%
+	mutate(Sample = str_remove(V1, ".*WES") %>%
+					str_remove(".CEL") %>%
+					str_remove(".*_")) %>%
+	left_join(hba_meta, by = "Sample")
+
+# Optional HbE join (allhb only)
+if (INCLUDE_HBE) {
+	hbe <- read.table("hbe_dosage.raw", header = TRUE, check.names = FALSE) %>%
+		as_tibble() %>%
+		transmute(Sample     = str_extract(FID, "[^_]+(?=\\.CEL$)"),
+				  HbE_dosage = `AX-96113243_T`)
+	base <- base %>% left_join(hbe, by = "Sample")
+} else {
+	base <- base %>% mutate(HbE_dosage = NA_real_)
+}
+
+# Carrier flags (untyped secondary marker -> reference / non-carrier)
+flags <- base %>%
+	mutate(
+		car37  = as.character(hba37) %in% HBA37_CARRIER_LEVELS,
+		car42  = as.character(hba42) %in% HBA42_CARRIER_LEVELS,
+		carcs  = as.character(hbacs) %in% HBACS_CARRIER_LEVELS,
+		carhbe = !is.na(HbE_dosage) & HbE_dosage >= 1,
+		hba37bin = as.integer(car37),
+		allhba   = as.integer(car37 | car42 | carcs),
+		allhb    = as.integer(car37 | car42 | carcs | carhbe)
+	)
+
+# SANITY: covariate samples must equal the existing warpedLMM_hba bed's samples.
+# If this stops, the reuse assumption is broken — do not proceed.
+fam_ids <- read.table("maf_05/warpedLMM_hba_clean.fam")$V1
+stopifnot(setequal(flags$V1, fam_ids))
+
+message("N (all three models): ", nrow(flags),
+		"   carriers  hba37bin=", sum(flags$hba37bin),
+		"  allhba=", sum(flags$allhba),
+		if (INCLUDE_HBE) paste0("  allhb=", sum(flags$allhb)) else "  (allhb gated off)")
+
+# ---- Three covariate files (FID/IID/age/sex/carrier), written to $WARP_BASE --
+flags %>% select(V1, V2, age, sex, carrier = hba37bin) %>%
+	write_tsv("multi_column_covar_hba37bin.csv", col_names = FALSE)
+
+flags %>% select(V1, V2, age, sex, carrier = allhba) %>%
+	write_tsv("multi_column_covar_allhba.csv", col_names = FALSE)
+
+if (INCLUDE_HBE) {
+	flags %>% select(V1, V2, age, sex, carrier = allhb) %>%
+		write_tsv("multi_column_covar_allhb.csv", col_names = FALSE)
+}
+```
+
+---
+
+# 3. (removed — no re-filtering needed)
+
+The original draft rebuilt genotype inputs with plink here. That step is
+unnecessary: the carrier models reuse the existing `warpedLMM_hba*` files (same
+samples, SNPs, and k0 set as the published `hba` model). If those files were
+ever cleaned away, regenerate them by re-running the parent Rmd's per-MAF
+filtering block (produces `hw_maf`) followed by its `--- HBA ---` recode block —
+but as long as `warpedLMM_hba.{bed,bim,fam}`, `warpedLMM_hba_clean.fam`, and
+`warpedLMM_hba_ld.bed` exist in each `maf_*` dir, skip straight to §4.
+
+---
+
+# 4. Run warpedLMM — 3 models × 3 MAF = 9 invocations
+
+Points at the **existing** `warpedLMM_hba` genotype inputs; only `--covariates`
+and `--output_directory` change across the three models. Requires
+`warpedLMM_hba.bed`, `warpedLMM_hba_clean.fam`, `warpedLMM_hba_ld.bed` present in
+each `maf_*` dir (confirm they exist in `maf_03` / `maf_01` too, not just
+`maf_05`).
+
+```{bash,eval=F}
+cd $WARP_PY   # warpedlmm-py3 is a source tree; run from here with absolute paths
+
+for MAF in maf_05 maf_03 maf_01; do
+	for MODEL in hba37bin allhba allhb; do
+		# skip allhb unless the covar file was built (HbE gate). Full if-block so
+		# it is safe under `set -euo pipefail` in the PBS wrapper — a bare
+		# `[ ] && [ ] && continue` chain returns non-zero and would abort the job.
+		if [ "$MODEL" = "allhb" ] && [ ! -f $WARP_BASE/multi_column_covar_allhb.csv ]; then
+			continue
+		fi
+		mkdir -p $WARP_BASE/$MAF/$MODEL
+		python3 -m warpedlmm \
+			$WARP_BASE/$MAF/warpedLMM_hba.bed \
+			$WARP_BASE/$MAF/warpedLMM_hba_clean.fam \
+			--covariates $WARP_BASE/multi_column_covar_${MODEL}.csv \
+			--k0-snp-file $WARP_BASE/$MAF/warpedLMM_hba_ld.bed \
+			--output_directory $WARP_BASE/$MAF/$MODEL \
+			--save \
+			--random_restarts 5
+	done
+done
+```
+
+PBS wrapper (recommended, esp. for `maf_01`) — same header template as the
+parent Rmd; loop over the three MAF tiers inside one job or submit three:
+
+```{bash,eval=F}
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N warpedlmm_hb_sensitivity
+#PBS -j oe
+#PBS -m ae
+#PBS -l walltime=24:00:00,mem=80GB,ncpus=10,jobfs=5GB
+#PBS -l storage=gdata/pq84+scratch/pq84
+#PBS -M <email>
+# (load modules + set paths as in §0, then the §4 loop for maf_05/03/01)
+```
+
+---
+
+# 5. Plotting (per MAF; auto-discovers model subdirs)
+
+Matches `imputation_1000G_warpedLMM_2.0.Rmd`. The warped plotter recursively
+discovers `gwas_results.feather` under the current directory and writes outputs
+(`manhattan_*`, `qq_*`, `lambda_*`, `sig_snps_*_K0_ld.txt`, `sug_snps_*_K0_ld.txt`)
+back into each model dir — so run it **once per MAF dir**, not per model. It
+picks up our `hba37bin` / `allhba` subdirs automatically (and re-touches
+`basic/covar/hba` harmlessly).
+
+```{bash,eval=F}
+cd $WARP_BASE/maf_05
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
+
+cd $WARP_BASE/maf_03
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
+
+cd $WARP_BASE/maf_01
+Rscript /g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/scripts_gadi/gwas_plots_warped_updated_framework.R
+```
+
+---
+
+# 6. Annotation (position-based; per model, per MAF)
+
+Verbatim from `imputation_1000G_warpedLMM_2.0.Rmd`'s annotation block — the one
+that produced the manuscript's `full_annotation.tsv` (columns
+`lead_snp is_imputed Chr ChrPos Dist PValue Beta SE warped Threshold Pos gene_name rsID label`).
+The **only** change is the `model` vector, pointed at our carrier dirs. It reads
+the plotter's `sig_snps_*_K0_ld.txt` / `sug_snps_*_K0_ld.txt`, maps `Chr:Pos` to
+the Axiom annotation for `gene_name`, flags imputed-with-no-proxy leads, and
+writes `full_annotation.tsv` into each dir. Producing it in this exact format is
+what makes §7 comparable to the published `hba` model.
+
+```{R,eval=F}
+library(tidyverse)
+
+WARP_BASE <- "/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+axiom_anno <- "/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv"
+
+extract_gene_name <- function(assoc_gene) {
+	if (is.na(assoc_gene) || assoc_gene == "---") return(NA_character_)
+	entries <- str_split(assoc_gene, " /// ")[[1]]
+	for (entry in entries) {
+		parts <- str_split(str_trim(entry), " // ")[[1]]
+		if (length(parts) >= 5 && str_trim(parts[5]) != "---" && str_trim(parts[5]) != "") {
+			return(str_trim(parts[5]))
+		}
+	}
+	NA_character_
+}
+
+axiom_anno_df <- read_csv(axiom_anno, comment = "#", show_col_types = FALSE) %>%
+	mutate(
+		Chromosome = suppressWarnings(as.numeric(Chromosome)),
+		Pos = suppressWarnings(as.numeric(`Physical Position`)),
+		gene_name = map_chr(`Associated Gene`, extract_gene_name)
+	) %>%
+	filter(!is.na(Chromosome), !is.na(Pos)) %>%
+	distinct(Chromosome, Pos, .keep_all = TRUE) %>%
+	select(Chromosome, Pos, gene_name)
+
+model_dirs <- expand.grid(
+	maf = c("maf_05", "maf_03", "maf_01"),
+	model = c("hba37bin", "allhba", "allhb"),   # <- our carrier models (was basic/covar/hba)
+	stringsAsFactors = FALSE
+) %>%
+	transmute(dir = file.path(WARP_BASE, maf, model)) %>%
+	pull(dir)
+
+for (d in model_dirs) {
+	if (!dir.exists(d)) next
+
+	sig_file <- list.files(d, pattern = "^sig_snps_.*_K0_ld\\.txt$", full.names = TRUE)
+	sug_file <- list.files(d, pattern = "^sug_snps_.*_K0_ld\\.txt$", full.names = TRUE)
+	if (length(sig_file) == 0 && length(sug_file) == 0) next
+
+	sig_df <- if (length(sig_file) > 0) read_tsv(sig_file[1], show_col_types = FALSE) %>% mutate(Threshold = "sig") else tibble()
+	sug_df <- if (length(sug_file) > 0) read_tsv(sug_file[1], show_col_types = FALSE) %>% mutate(Threshold = "sug") else tibble()
+
+	gwas_results <- bind_rows(sig_df, sug_df) %>%
+		mutate(Chr = suppressWarnings(as.numeric(Chr)),
+			   Pos = suppressWarnings(as.numeric(ChrPos))) %>%
+		filter(!is.na(Chr), !is.na(Pos))
+	if (nrow(gwas_results) == 0) next
+
+	gwas_results_annotated <- gwas_results %>%
+		left_join(axiom_anno_df, by = c("Chr" = "Chromosome", "Pos" = "Pos")) %>%
+		mutate(rsID = paste0("chr", as.integer(Chr), ":", as.integer(Pos)),
+			   label = coalesce(gene_name, rsID),
+			   is_imputed = is.na(gene_name)) %>%
+		arrange(Chr, Pos)
+
+	lead_status <- gwas_results_annotated %>%
+		filter(is_imputed) %>%
+		rowwise() %>%
+		mutate(lead_snp = if_else(any(axiom_anno_df$Chromosome == Chr &
+									  abs(axiom_anno_df$Pos - Pos) <= 50000), "Yes", "No")) %>%
+		ungroup() %>%
+		select(rsID, lead_snp)
+
+	lead_snp_df <- gwas_results_annotated %>%
+		left_join(lead_status, by = "rsID") %>%
+		mutate(lead_snp = if_else(is.na(lead_snp), "Yes", lead_snp))
+
+	write_tsv(lead_snp_df %>% relocate(lead_snp, is_imputed), file.path(d, "full_annotation.tsv"))
+
+	lead_snp_df %>%
+		filter(is_imputed & lead_snp == "No") %>%
+		select(rsID, Chr, Pos, PValue, Beta, SE, warped, Threshold) %>%
+		arrange(Chr, Pos) %>%
+		mutate(new_signal = c(TRUE, diff(Pos) > 50000 | diff(Chr) != 0),
+			   signal_id  = cumsum(new_signal)) %>%
+		select(-new_signal) %>%
+		write_tsv(file.path(d, "imputed_snps_no_lead.tsv"))
+
+	message("Annotated: ", d)
+}
+```
+
+---
+
+# 7. Does binary change the story? (`hba37bin` vs published ordinal `hba`)
+
+Compares the new binary `hba37bin` against the existing ordinal `hba` model per
+MAF tier, to decide whether to supersede or keep-alongside. Both
+`full_annotation.tsv` are in the same position-based format, so we join on
+`Chr:ChrPos` (the synthetic `rsID = chrN:pos` works equally well). Each table
+only holds SNPs already at sig/sug in that model, so we compare the assigned
+`Threshold` and flag any locus that appears in one coding but not the other, or
+changes tier. Runs locally on the small `full_annotation.tsv` files.
+
+`hba` here is the **published ordinal** model — already in this format in
+`Figures/1000g_para/hba/`; on Gadi it's `maf_*/hba/full_annotation.tsv`. (To regenerate
+the manhattan/annotation for `hba` too, include `hba` in
+§6's `model` vector — it's idempotent.)
+
+```{R,eval=F}
+library(tidyverse)
+
+# base dir holding maf_*/<model>/full_annotation.tsv (Gadi $WARP_BASE, or a local
+# download tree mirroring maf_*/hba/ and maf_*/hba37bin/)
+BASE <- "."
+
+read_model <- function(maf, model, tag) {
+	read_tsv(file.path(BASE, maf, model, "full_annotation.tsv"), show_col_types = FALSE) %>%
+		# the plotter's sug file (p<5e-5) is a superset of its sig file (p<5e-8),
+		# so every genome-wide hit appears twice (Threshold sig AND sug). Dedup to
+		# one row per SNP and recompute tier from PValue (unambiguous).
+		distinct(Chr, ChrPos, .keep_all = TRUE) %>%
+		transmute(Chr, ChrPos, gene_name, label,
+				  !!paste0("P_", tag)    := PValue,
+				  !!paste0("tier_", tag) := if_else(PValue < 5e-8, "sig", "sug"))
+}
+
+compare_one <- function(maf) {
+	ord <- read_model(maf, "hba",      "ord")
+	bin <- read_model(maf, "hba37bin", "bin")
+	full_join(ord, bin, by = c("Chr", "ChrPos")) %>%
+		mutate(maf = maf,
+			   gene_name = coalesce(gene_name.x, gene_name.y),
+			   in_ord = !is.na(P_ord),
+			   in_bin = !is.na(P_bin),
+			   changed = (tier_ord %in% "sig") != (tier_bin %in% "sig") | in_ord != in_bin)
+}
+
+cmp <- map_dfr(c("maf_05", "maf_03", "maf_01"), compare_one)
+
+# Headline: correlation of -log10 P over shared SNPs, and count of movers per tier
+cmp %>% group_by(maf) %>%
+	summarise(n_shared      = sum(in_ord & in_bin),
+			  pearson_log10 = cor(-log10(P_ord), -log10(P_bin), use = "complete.obs"),
+			  n_changed     = sum(changed, na.rm = TRUE),
+			  .groups = "drop")
+
+# The movers — any locus whose sig membership differs between ordinal and binary
+cmp %>% filter(changed) %>% arrange(maf, Chr, ChrPos) %>%
+	select(maf, Chr, ChrPos, gene_name, P_ord, tier_ord, P_bin, tier_bin) %>%
+	write_tsv("hba37_ordinal_vs_binary_crossings.tsv")
+```
+
+---
+
+# 8. Decision notes (post-run, back in the local manuscript dir)
+
+- **Supersede vs keep-alongside** the ordinal `hba` model: decide from §7. If
+  `n_crossed == 0` and the log10-p correlation is ~1, replace the ordinal model
+  with `hba37bin` in the supplement (cleaner nested series, no manuscript
+  rewrite). If
+  any locus crosses, keep both and report the crossing explicitly.
+- **`allhba` vs `hba37bin`**: expected near-identical (secondary α markers add
+  ≈5 carriers in this cohort). The value is the completeness statement for
+  reviewers, not a new signal — frame it that way.
+- **`allhb`**: only if Matt clears HbE scope. Adds ≈14 carriers; treat as the
+  "full haemoglobinopathy panel" robustness row.
+- **Cross-supplement symmetry**: if this becomes the primary sup model, mirror
+  the same three carrier models on the **severity / fastLMM** arm
+  (`imputation_1000G.Rmd`) — the covariate-file logic here drops in unchanged;
+  only the run command (fastLMM `single_snp`) differs.

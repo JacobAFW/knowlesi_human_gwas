@@ -1,0 +1,65 @@
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N subpheno_fastlmm
+#PBS -j oe
+#PBS -m ae
+#PBS -M <email>
+#PBS -l walltime=24:00:00,mem=80GB,ncpus=10,jobfs=5GB
+#PBS -l storage=gdata/pq84+scratch/pq84
+
+# ============================================================================
+# Arm A — severity sub-phenotype fastLMM (binary: Sm-with-criterion vs Um)
+# Does §4 (recode) + §5 (run) for all seven components at MAF>=5%.
+# Assumes §3 (the R build) has already written subpheno/<comp>_clean.fam and
+# subpheno/<comp>_exclude.tsv into $FAST_BASE/subpheno/.
+# Reuses hw_maf + multi_column_covar.fam; only --remove changes per component.
+# ============================================================================
+
+module load bcftools/1.12
+module load java/jdk-8.40
+module load R/4.3.1
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+source /g/data/pq84/python-3.9.2/bin/activate
+
+PROJ="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array"
+FAST_BASE="$PROJ/outdir/analyses/imputation/1000g/1000g_gwas"
+SCRIPTS="$PROJ/scripts_gadi"
+
+COMPONENTS="jaundice hyperparasit aki_renal acidosis resp_distress shock anaemia"
+
+cd "$FAST_BASE" || exit 1
+
+for COMP in $COMPONENTS; do
+  echo "=======================  [Arm A] $COMP  ======================="
+
+  # --- §4 recode: reuse hw_maf, only --remove changes; build k0 (LD-pruned) set ---
+  plink --bfile hw_maf --remove subpheno/${COMP}_exclude.tsv --make-bed --out subpheno/${COMP}
+  plink --bfile subpheno/${COMP} --indep-pairwise 50 5 0.5 --out subpheno/${COMP}_ld
+  plink --bfile subpheno/${COMP} --make-bed --exclude subpheno/${COMP}_ld.prune.out --out subpheno/${COMP}_ld
+
+  # --- §5 run in an ISOLATED dir so nothing collides with the main severity
+  #     scan's testing*/fast* files in $FAST_BASE ---
+  RUN="$FAST_BASE/subpheno/${COMP}_run"
+  rm -rf "$RUN"; mkdir -p "$RUN"; cd "$RUN" || exit 1
+
+  for ext in bed bim fam; do cp ../${COMP}.${ext}    fastLMM_covar.${ext};    done
+  for ext in bed bim fam; do cp ../${COMP}_ld.${ext} fastLMM_covar_ld.${ext}; done
+  cp ../${COMP}_clean.fam            fastLMM_covar_clean.fam
+  cp "$FAST_BASE/multi_column_covar.fam" .
+
+  python3 $SCRIPTS/fastlmm_subpheno.py       # -> testing_covar.tsv, testing_K0_ld_covar.tsv
+  Rscript $SCRIPTS/gwas_plots_subpheno.R     # -> sig_snps_* / sug_snps_* / lambda_* (Manhattan/QQ off)
+  Rscript $SCRIPTS/annotate_fastlmm_covar.R  # -> full_annotation_covar.tsv, imputed_snps_no_lead_covar.tsv
+
+  OUT="$FAST_BASE/subpheno/${COMP}_out"; mkdir -p "$OUT"
+  cp testing*_covar.tsv sig_snps_*_covar.txt sug_snps_*_covar.txt lambda_*_covar.txt \
+     full_annotation_covar.tsv imputed_snps_no_lead_covar.tsv "$OUT"/ 2>/dev/null
+
+  cd "$FAST_BASE" || exit 1
+  rm -rf "$RUN"
+done
+
+echo "Arm A complete. Per-component outputs in $FAST_BASE/subpheno/<component>_out/"

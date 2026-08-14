@@ -37,7 +37,7 @@ Outputs (DE `pub_theme` style):
 start_pbs_big_boy
 module load R/4.3.1
 module load plink
-export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
 cd /g/data/pq84/malaria/Pk_trancsriptomics/outputs/analyses
 ```
 

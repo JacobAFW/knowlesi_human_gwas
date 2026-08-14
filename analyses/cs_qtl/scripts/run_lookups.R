@@ -14,7 +14,7 @@ suppressPackageStartupMessages({
   library(jsonlite)
 })
 
-OUT_DIR <- "/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/drafts/cs_qtl_v2/results"
+OUT_DIR <- "/path/to/Human_GWAS/drafts/cs_qtl_v2/results"
 
 # ---- PlasmoDB lookups ------------------------------------------------------
 # PlasmoDB has a REST/JSON service. Each gene record is at:
@@ -189,5 +189,5 @@ cat(sprintf("  ok: %d   no_hit/no_consequence: %d   error: %d\n",
             sum(ensembl_out$status %in% c("no_hit", "no_consequence", "intergenic")),
             sum(str_starts(ensembl_out$status, "error"))))
 
-cat("\nDone. Paste the two TSVs back to Claude or share them — I'll then\n")
+cat("\nDone. Use the two TSVs written above to\n")
 cat("update the cs_qtl_biology.xlsx with the resolved gene names + functions.\n")

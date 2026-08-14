@@ -19,7 +19,7 @@ variants.
 
 ---
 
-### 🧬 Analyses included
+### Analyses included
 
 - [x] **Axiom array genotyping** (Affymetrix APT: DQC, genotype calling, QC) — HPC / Gadi
 - [x] **Imputation** against the 1000 Genomes reference panel
@@ -31,7 +31,7 @@ variants.
 - [x] **NLRP3 effector-expression** analysis
 - [x] **Structural analysis** of lead variants (AlphaFold/ColabFold models, foldseek homology, PyMOL figures)
 
-### 📂 Directory structure
+### Directory structure
 
 ```plaintext
 .
@@ -56,7 +56,7 @@ variants.
 
 ---
 
-### ⚙️ Software environment
+### Software environment
 
 A pinned conda environment is provided in [`envs/`](./envs). To reproduce it:
 
@@ -71,7 +71,7 @@ the top of each workflow and in the Snakemake `config/` files. The forked
 [warpedLMM-py3](https://github.com/vivaxgen/warpedLMM-py3) is used for GWAS
 with continuous phenotypes.
 
-### 🔁 Reproducibility & transparency
+### Reproducibility & transparency
 
 All steps — from raw genotyping on HPC through to figure generation — are
 captured here as version-controlled scripts and modular Snakemake workflows.
@@ -79,10 +79,10 @@ Cluster execution settings live in each pipeline's `config/pbs-submission/`.
 File paths in the HPC vignettes point to the original Gadi project space and
 should be adapted to your environment.
 
-This is a large codebase; if anything is unclear, please open an issue or
-reach out — I'm happy to help.
+This is a large codebase. Questions about the analyses or requests for
+clarification are welcome via the issue tracker.
 
-### 📊 Data availability
+### Data availability
 
 Individual-level human genotype and phenotype data are subject to participant
 consent and ethics restrictions and are **not** distributed here. Data access,
@@ -91,12 +91,12 @@ controlled-access repositories, and accession numbers are described in the
 referenced by the structural scripts (e.g. PDB entries) are available from
 their respective archives.
 
-### 📄 Citation
+### Citation
 
 If you use this code, please cite the manuscript (citation/DOI to be added on
 publication) and this repository (archived release DOI via Zenodo — see
 release notes).
 
-### 📄 License
+### License
 
 Released under the [MIT License](./LICENSE).

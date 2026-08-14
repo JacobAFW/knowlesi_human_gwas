@@ -1,0 +1,92 @@
+#!/bin/bash
+#PBS -P pq84
+#PBS -q normalbw
+#PBS -N idc_density_warped
+#PBS -j oe
+#PBS -m ae
+#PBS -M <email>
+#PBS -l walltime=48:00:00,mem=80GB,ncpus=10,jobfs=5GB
+#PBS -l storage=gdata/pq84+scratch/pq84
+
+# ============================================================================
+# Parasite IDC absolute-density warpedLMM scan (host genotype vs stage density)
+#
+# Sibling of submit_subpheno_warped.pbs. Outcomes are log10(stage_proportion x
+# parasitaemia + 1); parasitaemia is INSIDE the outcome, so the covariate file is
+# age/sex only (multi_column_covar.csv), reused verbatim.
+#
+# Per outcome, warpedLMM needs genotype + phenotype + covariate + k0 on the
+# IDENTICAL sample set (else "operands could not be broadcast"). So we intersect
+# each outcome's clean fam with the covariate file, rebuild bed + k0 + matched
+# phenotype + matched covariate on that shared set, then run.
+#
+# PREREQ: run §0-§3 of idc_density_gwas.Rmd first so that, in $WARP_BASE/idc/,
+# each outcome has <OUT>_clean.fam (FID IID value). This job does §4 + §5.
+#
+# One MAF>=5% job runs all ten outcomes (six P. berghei density + three P. knowlesi
+# asexual density + the sexual:asexual composition balance). Each is small (n ~150) -> quick.
+# For maf_03 / maf_01, point MAF below at the sub-tier and rebuild §3 there.
+# ============================================================================
+
+module load bcftools/1.12
+module load java/jdk-8.40
+module load R/4.3.1
+export R_LIBS=$HOME/.local/lib/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+source /g/data/pq84/python-3.9.2/bin/activate
+
+WARP_BASE="/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+WARP_PY="/g/data/pq84/malaria/warpedLMM-py3"
+MAF=maf_05
+MDIR=$([ "$MAF" = maf_05 ] && echo "$WARP_BASE" || echo "$WARP_BASE/$MAF")
+COVAR="$WARP_BASE/multi_column_covar.csv"      # FID IID age sex (parasitaemia NOT added)
+
+# P. berghei density (primary) + P. knowlesi asexual density (sensitivity) + composition balance
+OUTCOMES="gam_total gam_female gam_male ring troph schizont ring_pk troph_pk schizont_pk sexasex_bal"
+
+# --- §4 align (pheno ∩ covar) + recode per outcome ---
+cd "$MDIR" || exit 1
+
+# preflight: Rmd §3 must have written the per-outcome clean fams before this job runs
+if ! ls idc/*_clean.fam >/dev/null 2>&1; then
+  echo "ERROR: no idc/*_clean.fam in $MDIR — run idc_density_gwas.Rmd §3 (R) first, then resubmit." >&2
+  exit 1
+fi
+
+for OUT in $OUTCOMES; do
+  echo "=======================  [align+recode] $OUT  ======================="
+  CLEAN="idc/${OUT}_clean.fam"                  # FID IID value  (from Rmd §3)
+  if [ ! -f "$CLEAN" ]; then echo "  MISSING $CLEAN — run Rmd §3 first; skipping"; continue; fi
+
+  # matched phenotype = clean-fam rows whose sample is ALSO in the covariate file
+  awk 'NR==FNR{c[$1"|"$2]=1; next} ($1"|"$2) in c' "$COVAR" "$CLEAN" > idc/${OUT}_clean_m.fam
+  # matched covariate = covar rows in the SAME order as the matched phenotype
+  awk 'NR==FNR{a[$1"|"$2]=$0; next} ($1"|"$2) in a {print a[$1"|"$2]}' "$COVAR" idc/${OUT}_clean_m.fam > idc/${OUT}_covar_m.csv
+  # keep list (FID IID) for plink
+  awk '{print $1, $2}' idc/${OUT}_clean_m.fam > idc/${OUT}_keep.txt
+
+  echo "  samples: clean=$(wc -l < "$CLEAN")  covar-matched=$(wc -l < idc/${OUT}_clean_m.fam)"
+
+  # recode genotypes + k0 to exactly the matched (keep) set
+  plink --bfile hw_maf --keep idc/${OUT}_keep.txt --make-bed --out idc/${OUT}
+  plink --bfile idc/${OUT} --indep-pairwise 50 5 0.5 --out idc/${OUT}_ld
+  plink --bfile idc/${OUT} --exclude idc/${OUT}_ld.prune.out --make-bed --out idc/${OUT}_ld
+done
+
+# --- §5 run warpedLMM per outcome (pheno/covar/bed/k0 all share the matched set) ---
+cd "$WARP_PY" || exit 1
+for OUT in $OUTCOMES; do
+  [ -f "$MDIR/idc/${OUT}_clean_m.fam" ] || continue
+  echo "=======================  [warpedLMM] $OUT  ======================="
+  mkdir -p "$MDIR/idc/${OUT}_out"
+  python3 -m warpedlmm \
+    $MDIR/idc/${OUT}.bed \
+    $MDIR/idc/${OUT}_clean_m.fam \
+    --covariates $MDIR/idc/${OUT}_covar_m.csv \
+    --k0-snp-file $MDIR/idc/${OUT}_ld.bed \
+    --output_directory $MDIR/idc/${OUT}_out \
+    --save --random_restarts 5
+done
+
+echo "IDC density warpedLMM complete. Per-outcome gwas_results.feather in $MDIR/idc/<outcome>_out/"

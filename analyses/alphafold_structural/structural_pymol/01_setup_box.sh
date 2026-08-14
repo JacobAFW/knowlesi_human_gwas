@@ -3,7 +3,7 @@
 # Run once. Safe to re-run.
 set -euo pipefail
 
-BOX=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/vvg-box
+BOX=/path/to/Human_GWAS/vvg-box
 
 # 1. activate the box (sets MAMBA_ROOT_PREFIX + activates env 'vvg-box')
 source "${BOX}/bin/activate"
@@ -21,7 +21,7 @@ python -c "import Bio; print('biopython', Bio.__version__)"
 pymol -cq -d "print('pymol ok')" 2>/dev/null || echo "pymol: check (see notes)"
 foldseek version 2>/dev/null || echo "foldseek: check (see notes)"
 
-# NOTES / fallbacks (let Claude Code handle if hit):
+# NOTES / fallbacks (if the checks above fail):
 #  * pymol-open-source: if no osx-arm64 build resolves, try adding  -c schrodinger  (pymol),
 #    or install via pip in the env:  pip install pymol-open-source-whl  (community wheel).
 #  * foldseek: bioconda osx-arm64 may be missing -> use the official macOS binary from

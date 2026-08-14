@@ -23,7 +23,7 @@
 
 suppressPackageStartupMessages({library(tidyverse)})
 
-R <- "/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/drafts/cs_qtl_v2/results"
+R <- "/path/to/Human_GWAS/drafts/cs_qtl_v2/results"
 
 vep <- read_tsv(file.path(R, "ensembl_lookups.tsv"), show_col_types = FALSE) %>%
   transmute(host_id        = snp,

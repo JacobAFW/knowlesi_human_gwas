@@ -4,9 +4,9 @@ __default__:
   mem_mb: 8000
   walltime: "12:00:00"
   storage: "gdata/pq84+scratch/pq84"
-  account: "jw1542"
+  account: "<user>"
   queue: "normalbw"
-  email: "jacob.westaway@menzies.edu.au"
+  email: "<email>"
   mailon: "a"
   jobout: "oe"
 

@@ -22,7 +22,7 @@ suppressPackageStartupMessages({
 })
 
 # ---- Paths -----------------------------------------------------------------
-BASE_DIR    <- "/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/drafts/cs_qtl_v2"
+BASE_DIR    <- "/path/to/Human_GWAS/drafts/cs_qtl_v2"
 RESULTS_DIR <- file.path(BASE_DIR, "results")
 FIG_DIR     <- file.path(BASE_DIR, "figures")
 dir.create(FIG_DIR, showWarnings = FALSE, recursive = TRUE)

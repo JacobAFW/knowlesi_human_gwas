@@ -34,7 +34,7 @@ with a hard zero spike from Controls would be uninformative.
 module load bcftools/1.12
 module load java/jdk-8.40
 module load R/4.3.1
-export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
 export PATH=$PATH:/g/data/pq84/bin/plink2/
 export PATH=$PATH:/g/data/pq84/bin/structure
 
@@ -341,7 +341,7 @@ template you used in `imputation_1000G.Rmd`:
 #PBS -m ae
 #PBS -l walltime=24:00:00,mem=80GB,ncpus=10,jobfs=5GB
 #PBS -l storage=gdata/pq84+scratch/pq84
-#PBS -M jacob.westaway@menzies.edu.au
+#PBS -M <email>
 
 # (set up modules + paths as above, then the three warpedlmm invocations)
 ```

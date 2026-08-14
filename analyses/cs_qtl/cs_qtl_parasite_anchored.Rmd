@@ -25,7 +25,7 @@ Gadi directories — both need to be readable from `CSQTL_DIR`.
 start_pbs_big_boy
 module load R/4.3.1
 module load htslib/1.16
-export R_LIBS=/home/588/jw1542/.local/lib/R_4.3:$R_LIBS
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
 source /g/data/pq84/malaria/boxes/eqtl/bin/activate
 export PATH=$PATH:/g/data/pq84/bin/plink2/
 
@@ -51,13 +51,13 @@ mkdir -p $CSQTL_DIR
 cd $CSQTL_DIR
 
 # ---- Local smoke paths (n = 50 test cohort) — uncomment for local run ---
-# HOST_DATA_DIR=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs
+# HOST_DATA_DIR=/path/to/Human_GWAS/cs_qtl_local/inputs
 # HOST_BED_PREFIX=$HOST_DATA_DIR/host_subset
-# PARASITE_DATA_DIR=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs
+# PARASITE_DATA_DIR=/path/to/Human_GWAS/cs_qtl_local/inputs
 # PARASITE_BED_PREFIX=$PARASITE_DATA_DIR/parasite_subset
-# METADATA_FILE=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs/cs_qtl_metadata_foundation.tsv
-# PARASITE_HITS=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/cs_qtl_local/inputs/parasite_gwas_hits_clean.tsv
-# CSQTL_DIR=/Users/jacobwestaway/Desktop/Menzies/Publications/Human_GWAS/drafts/cs_qtl_v2/local_test/parasite_anchored
+# METADATA_FILE=/path/to/Human_GWAS/cs_qtl_local/inputs/cs_qtl_metadata_foundation.tsv
+# PARASITE_HITS=/path/to/Human_GWAS/cs_qtl_local/inputs/parasite_gwas_hits_clean.tsv
+# CSQTL_DIR=/path/to/Human_GWAS/drafts/cs_qtl_v2/local_test/parasite_anchored
 ```
 
 # 1 Sample harmonisation — paired host/parasite, n = 213
@@ -67,7 +67,7 @@ The overlap files (`overlap_samples_index.tsv`, `host_keep.tsv`,
 (same inputs → same outputs). Either re-run the block below or symlink
 from the host-anchored `CSQTL_DIR` to save the join step. Re-running is
 the safer default — if the upstream BEDs or metadata have shifted between
-scans, you want the assertion to fire here rather than further downstream.
+scans, the assertion should fire here rather than further downstream.
 
 ```{r, eval = FALSE}
 library(tidyverse)
@@ -206,7 +206,7 @@ parasite (small genome — 0.6–3.4 Mb chromosomes):
 Parasite hits have no `is_imputed` flag — the imputed-friend filter
 step from Scan A's §5 is skipped here.
 
-> ⚠️ **FLAG — parasite SNP ID matching to .bim**
+> **FLAG — parasite SNP ID matching to .bim**
 >
 > `parasite_gwas_hits_clean.tsv` carries a `SNP` column in `chr08:1671007`
 > format. The R block below passes that column directly to PLINK

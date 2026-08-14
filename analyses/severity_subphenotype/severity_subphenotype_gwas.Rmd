@@ -1,0 +1,367 @@
+---
+title: "Severity sub-phenotype GWAS — WHO component phenotypes (fastLMM binary + warpedLMM continuous)"
+author: "Jacob Westaway"
+date: "2026-08"
+output: html_document
+---
+
+# Overview
+
+This Rmd **extends** the two primary human-GWAS pipelines:
+
+ - `imputation_1000G.Rmd` — severity **fastLMM** (Sm vs Um), and
+ - `imputation_1000G_warpedLMM.Rmd` — parasitaemia **warpedLMM** (continuous).
+
+It **reuses** the per-MAF, post-merge, QC'd genotype products those pipelines already
+produced on Gadi (`hw_maf.{bed,bim,fam}` + `hw_maf_ld` in each MAF dir) and the existing
+age/sex covariate file (`multi_column_covar.fam`). It does **not** re-impute, re-merge, or
+re-filter to `hw_maf`.
+
+## What's new vs the HB-sensitivity Rmd (and why it can't be a pure reuse)
+
+The HB-sensitivity Rmd (`hb_covariate_sensitivity_warpedLMM.Rmd`) swaps only the **covariate**
+on a *fixed* phenotype and sample set, so it reuses one fixed `warpedLMM_hba*` `.bed` untouched.
+Here we swap the **phenotype (case definition)** — so the *included sample set changes per
+component* (case = severe-with-criterion, control = Um; different exclusions each time). We
+therefore cannot reuse a single fixed `.bed`; each phenotype gets its own `--remove` + recode
+from `hw_maf` (the same lightweight recode the parent Rmds run in their `--- fastLMM/warpedLMM
+input ---` blocks). Everything *upstream* of `hw_maf` is still reused as-is. This is the one place
+we deviate from the HB template, and it's forced by the analysis, not by choice.
+
+## Two arms
+
+| Arm | Engine | Phenotype | Components |
+|---|---|---|---|
+| **A** | fastLMM `single_snp` (mirrors `imputation_1000G.Rmd`) | binary: **Sm-with-criterion vs Um** (same Um base as the main scan) | jaundice, hyperparasitaemia, AKI/renal, acidosis, respiratory distress, shock (+ anaemia, underpowered) |
+| **B** | warpedLMM (mirrors `imputation_1000G_warpedLMM.Rmd`) | continuous surrogate lab across Sm+Um | Hb, creatinine, bilirubin, bicarbonate (+ platelets) |
+
+Phenotype coding for Arm A is **identical to the main severity model** (`Sm=3`, `Um=2`, Control=1,
+excluded=NA), just restricting the "3" group to severe patients meeting the given criterion — so
+each sub-scan is directly comparable to `Figures/1000g/` on the same coding, covariates and k0.
+
+Primary reporting tier **MAF ≥ 5%**; extend to 3%/1% only for supplementary symmetry.
+
+## CONFIRM BEFORE RUNNING
+
+1. **`hw_maf.{bed,bim,fam}` + `hw_maf_ld.*` exist** in each MAF dir of the fastLMM tree
+   (`$FAST_BASE`, `$FAST_BASE/maf_03`, `$FAST_BASE/maf_01`) and the warpedLMM tree (`$WARP_BASE/...`).
+   The parent Rmds `rm -f fast*`/leave `hw_maf` in place, so these should persist; if they were
+   cleaned, re-run the parent's per-MAF filtering block first (nothing above `hw_maf` changes).
+2. **`multi_column_covar.fam`** (FID/IID/age/sex, sex F=1/M=2) exists from the main covar run and
+   covers all non-Control complete-covariate cases — we reuse it verbatim as the Arm-A covariate.
+3. **fastLMM wrapper — resolved.** The main scan's `fastlmm_hg_updated.py` runs all three models
+   (basic/covar/hba) on fixed filenames and `gwas_plots_hg_updated.R` renders a Manhattan+QQ per
+   model. For the sub-phenotype loop that's wrong (missing basic/hba inputs would crash; ~7×
+   Manhattan/QQ we don't need). So this Rmd uses three lean, sub-phenotype variants (generated
+   alongside it, upload to `$SCRIPTS` in §1) that keep the output structure and plot aesthetics
+   identical but run only what we need:
+   - `fastlmm_subpheno.py` — the **covar model only** (age+sex, linreg + K0 mixed model), same fixed
+     input names (`fastLMM_covar*`, `multi_column_covar.fam`) and same output names
+     (`testing_covar.tsv`, `testing_K0_ld_covar.tsv`).
+   - `gwas_plots_subpheno.R` — identical to the main plotter but `MAKE_PLOTS <- FALSE` (Manhattan/QQ
+     off; `sig_snps_*`/`sug_snps_*`/`lambda_*` tables unchanged). Flip to TRUE for a specific
+     phenotype if its Manhattan/QQ is required — aesthetics are byte-identical.
+   - `annotate_fastlmm_covar.R` — the main scan's fastLMM annotation block as a standalone script →
+     `full_annotation_covar.tsv` per component, same columns as the main scan (one fix: it does NOT
+     replicate the parent's `skip = 11` on the sug file, which would silently drop hits from the
+     small sub-phenotype scans).
+
+---
+
+# 0. Environment (Gadi)
+
+```{bash,eval=F}
+module load bcftools/1.12
+module load java/jdk-8.40
+module load R/4.3.1
+export R_LIBS=/path/to/R_libs/R_4.3:$R_LIBS
+export PATH=$PATH:/g/data/pq84/bin/plink2/
+export PATH=$PATH:/g/data/pq84/bin/structure
+source /g/data/pq84/python-3.9.2/bin/activate
+
+PROJ="/g/data/pq84/malaria/Parasite_and_human_genetic_risk_factors_for_Pk_malaria/human_genomics/axiom_array"
+# fastLMM (severity) working tree — holds hw_maf{,_ld} + multi_column_covar.fam per MAF
+FAST_BASE="$PROJ/outdir/analyses/imputation/1000g/1000g_gwas"
+# warpedLMM working tree — holds hw_maf{,_ld} per MAF (staged copy)
+WARP_BASE="/g/data/pq84/malaria/warpedLMM/warpedLMM/data/human/1000g"
+WARP_PY="/g/data/pq84/malaria/warpedLMM-py3"
+SCRIPTS="$PROJ/scripts_gadi"
+GWAS_META="$PROJ/outdir/analyses/gwas_metadata.tsv"
+AXIOM_ANNO="$PROJ/data/axiom_lib_data/Axiom_Pk_mal.na36.r1.a1.annot.csv"
+```
+
+# 1. Upload the sub-phenotype metadata
+
+Built locally (`gwas_severity_subphenotypes.tsv`; one row per genotyped sample, keyed on
+`array_iid` = the genotype FAM FID/IID, plus severity + WHO component flags + continuous labs). Copy
+it to both working trees.
+
+```{bash,eval=F}
+# from the local machine — the pheno tsv + the three lean sub-phenotype scripts
+scp drafts/severity_subphenotypes/gwas_severity_subphenotypes.tsv \
+    <user>@<hpc-login-host>:$FAST_BASE/
+scp scripts/fastlmm_subpheno.py scripts/gwas_plots_subpheno.R scripts/annotate_fastlmm_covar.R \
+    <user>@<hpc-login-host>:$SCRIPTS/
+# and mirror the tsv into the warp tree for Arm B
+cp $FAST_BASE/gwas_severity_subphenotypes.tsv $WARP_BASE/
+```
+
+---
+
+# 2. Config — which phenotypes to scan (edit here)
+
+Frequencies are from the V1 frequency gate (severe-positive n among 131 Sm) and the continuous-lab
+completeness among the 1493 Sm+Um. Edit the two vectors to add/drop phenotypes.
+
+```{R,eval=F}
+# ---- Arm A: binary components -> the flag column in the tsv (Sm-with-flag vs Um) ----
+# gate: jaundice 55, hyperparasit 53, aki_renal 38 (primary); acidosis 22, resp_distress 18,
+#       shock 17 (2nd tier); anaemia 12 (marginal — the continuous Hb scan is the real test).
+BINARY_COMPONENTS <- c("jaundice", "hyperparasit", "aki_renal", "acidosis",
+                       "resp_distress", "shock", "anaemia")
+
+# ---- Arm B: continuous surrogate -> the lab column in the tsv (quantitative, Sm+Um) ----
+# n non-missing (Sm+Um): hb 1464, creatinine 1434, platelets 1361, bilirubin 1187, bicarbonate 1109.
+# hb/creatinine/bilirubin/bicarbonate = continuous surrogates of WHO criteria
+#   (anaemia / renal / hepatic / acidosis).
+# platelets = NOT a WHO criterion, but a PUBLISHED knowlesi severity marker: thrombocytopenia
+#   <=45k/uL -> OR 5.27 for complications (Willmann et al. 2012 Malar J, doi:10.1186/1475-2875-11-363;
+#   see also Barber/Anstey 2011 EID, doi:10.3201/eid1705.101489). Keep it, but label as a
+#   "severity-associated marker" (not a WHO component) in the write-up. Drop from the vector below
+#   to restrict Arm B strictly to WHO-criterion surrogates.
+# NB: parasitaemia is ALREADY the main warpedLMM scan — do NOT duplicate it here.
+# NB: gcs is unreliable in the Sabah master (placeholder 15) — excluded.
+CONTINUOUS_LABS <- c("hb", "creatinine", "bilirubin", "bicarbonate", "platelets")
+
+MAF_TIERS <- c("maf_05")   # add "maf_03","maf_01" for supplementary symmetry
+```
+
+---
+
+# 3. Build per-phenotype input files from the tsv
+
+One pass in R, run once in each working tree. For **each MAF tier** we read that tier's `hw_maf.fam`
+(the exact genotyped sample set), join the tsv on `array_iid`, and emit — per phenotype —
+a 3-column clean fam and a plink `--remove` exclusion list. A `stopifnot` guards that every
+phenotype's samples are a subset of `hw_maf.fam` (the reuse-integrity check, mirroring the HB Rmd's
+`setequal`).
+
+```{R,eval=F}
+library(tidyverse)
+FAST_BASE <- Sys.getenv("FAST_BASE"); WARP_BASE <- Sys.getenv("WARP_BASE")
+BINARY_COMPONENTS <- c("jaundice","hyperparasit","aki_renal","acidosis","resp_distress","shock","anaemia")
+CONTINUOUS_LABS   <- c("hb","creatinine","bilirubin","bicarbonate","platelets")
+MAF_TIERS         <- c("maf_05")
+
+pheno <- read_tsv(file.path(FAST_BASE, "gwas_severity_subphenotypes.tsv"), show_col_types = FALSE)
+
+build_for_tree <- function(tree, maf, arm) {
+  maf_dir <- if (maf == "maf_05") tree else file.path(tree, maf)
+  fam <- read.table(file.path(maf_dir, "hw_maf.fam")) %>% as_tibble()   # V1=FID, V2=IID, ... V6=orig pheno
+  # join tsv by array_iid == fam V1 (full CEL string)
+  j <- fam %>% select(V1, V2) %>% left_join(pheno, by = c("V1" = "array_iid"))
+  pdir <- file.path(maf_dir, "subpheno"); dir.create(pdir, showWarnings = FALSE, recursive = TRUE)
+
+  if (arm == "A") {
+    for (comp in BINARY_COMPONENTS) {
+      d <- j %>% mutate(P = case_when(
+                 severity == "Sm" & .data[[comp]] == "Y" ~ 3L,   # case: severe meeting criterion
+                 severity == "Um"                        ~ 2L,   # control: uncomplicated (same Um base)
+                 TRUE                                    ~ NA_integer_))
+      clean   <- d %>% filter(!is.na(P)) %>% transmute(V1, V2, P)
+      exclude <- d %>% filter(is.na(P))  %>% transmute(V1, V2)
+      write_tsv(clean,   file.path(pdir, paste0(comp, "_clean.fam")),      col_names = FALSE)
+      write_tsv(exclude, file.path(pdir, paste0(comp, "_exclude.tsv")),    col_names = FALSE)
+      stopifnot(all(clean$V1 %in% fam$V1))
+      message(sprintf("[A %s %s] cases(Sm∩%s)=%d  controls(Um)=%d  excluded=%d",
+                      maf, comp, comp, sum(d$P==3,na.rm=T), sum(d$P==2,na.rm=T), nrow(exclude)))
+    }
+  } else {
+    for (lab in CONTINUOUS_LABS) {
+      d <- j %>% mutate(V = suppressWarnings(as.numeric(.data[[lab]])),
+                        keep = severity %in% c("Sm","Um") & !is.na(V))
+      clean   <- d %>% filter(keep)  %>% transmute(V1, V2, V)
+      exclude <- d %>% filter(!keep) %>% transmute(V1, V2)
+      write_tsv(clean,   file.path(pdir, paste0(lab, "_clean.fam")),   col_names = FALSE)
+      write_tsv(exclude, file.path(pdir, paste0(lab, "_exclude.tsv")), col_names = FALSE)
+      stopifnot(all(clean$V1 %in% fam$V1))
+      message(sprintf("[B %s %s] n(Sm+Um with %s)=%d  excluded=%d", maf, lab, lab, nrow(clean), nrow(exclude)))
+    }
+  }
+}
+
+for (m in MAF_TIERS) build_for_tree(FAST_BASE, m, "A")   # fastLMM tree
+for (m in MAF_TIERS) build_for_tree(WARP_BASE, m, "B")   # warpedLMM tree
+```
+
+---
+
+# 4. Recode genotypes per phenotype (reuse `hw_maf`, only `--remove` changes)
+
+Mirrors the parent Rmds' fastLMM/warpedLMM input-prep, looped over phenotypes. `hw_maf` is reused;
+we only remove the per-phenotype excluded samples, LD-prune for the k0 set, and write the 3-col clean
+fam (phenotype in col 3). Run per MAF dir.
+
+```{bash,eval=F}
+# ---------- Arm A (fastLMM tree) ----------
+for MAF in maf_05; do    # add maf_03 maf_01 as needed
+  MDIR=$([ "$MAF" = maf_05 ] && echo "$FAST_BASE" || echo "$FAST_BASE/$MAF")
+  cd "$MDIR"
+  for COMP in jaundice hyperparasit aki_renal acidosis resp_distress shock anaemia; do
+    plink --bfile hw_maf --remove subpheno/${COMP}_exclude.tsv --make-bed --out subpheno/${COMP}
+    plink --bfile subpheno/${COMP} --indep-pairwise 50 5 0.5 --out subpheno/${COMP}_ld
+    plink --bfile subpheno/${COMP} --make-bed --exclude subpheno/${COMP}_ld.prune.out --out subpheno/${COMP}_ld
+    # phenotype clean fam (FID/IID/pheno) already written in §3 as ${COMP}_clean.fam
+  done
+done
+
+# ---------- Arm B (warpedLMM tree) ----------
+for MAF in maf_05; do
+  MDIR=$([ "$MAF" = maf_05 ] && echo "$WARP_BASE" || echo "$WARP_BASE/$MAF")
+  cd "$MDIR"
+  for LAB in hb creatinine bilirubin bicarbonate platelets; do
+    plink --bfile hw_maf --remove subpheno/${LAB}_exclude.tsv --make-bed --out subpheno/${LAB}
+    plink --bfile subpheno/${LAB} --indep-pairwise 50 5 0.5 --out subpheno/${LAB}_ld
+    plink --bfile subpheno/${LAB} --make-bed --exclude subpheno/${LAB}_ld.prune.out --out subpheno/${LAB}_ld
+  done
+done
+```
+
+---
+
+# 5. Run
+
+## Arm A — fastLMM (per component)
+
+For each component: stage its inputs under the `fastLMM_covar*` names the scripts read, reuse the
+existing `multi_column_covar.fam` (age/sex), run the three lean scripts, then archive the outputs
+into `subpheno/<component>_out/`. `run_fastlmm.tsv` collects the per-component case/control N and λ.
+
+```{bash,eval=F}
+for MAF in maf_05; do
+  MDIR=$([ "$MAF" = maf_05 ] && echo "$FAST_BASE" || echo "$FAST_BASE/$MAF")
+  cd "$MDIR"
+  for COMP in jaundice hyperparasit aki_renal acidosis resp_distress shock anaemia; do
+    # stage this component's genotypes + k0 + phenotype under the fixed names
+    for ext in bed bim fam; do cp subpheno/${COMP}.${ext}    fastLMM_covar.${ext};    done
+    for ext in bed bim fam; do cp subpheno/${COMP}_ld.${ext} fastLMM_covar_ld.${ext}; done
+    cp subpheno/${COMP}_clean.fam  fastLMM_covar_clean.fam
+    # multi_column_covar.fam (age/sex) reused verbatim from the main covar run — already in $MDIR
+
+    python3 $SCRIPTS/fastlmm_subpheno.py       # -> testing_covar.tsv, testing_K0_ld_covar.tsv
+    Rscript $SCRIPTS/gwas_plots_subpheno.R     # -> sig_snps_*/sug_snps_*/lambda_* (no Manhattan/QQ)
+    Rscript $SCRIPTS/annotate_fastlmm_covar.R  # -> full_annotation_covar.tsv, imputed_snps_no_lead_covar.tsv
+
+    mkdir -p subpheno/${COMP}_out
+    mv testing*_covar.tsv sig_snps_*_covar.txt sug_snps_*_covar.txt lambda_*_covar.txt \
+       full_annotation_covar.tsv imputed_snps_no_lead_covar.tsv subpheno/${COMP}_out/ 2>/dev/null
+    rm -f fastLMM_covar*
+  done
+done
+```
+
+PBS wrapper (recommended): same header as the parent Rmds (`#PBS -P pq84 -q normalbw
+-l walltime=24:00:00,mem=80GB,ncpus=10`), body = the loop above. One MAF≥5% job runs all seven
+components; each is small (≤131 cases), so this is quick.
+
+## Arm B — warpedLMM (per continuous lab)
+
+Mirror of `imputation_1000G_warpedLMM.Rmd` §Run, looped over labs. Reuse `multi_column_covar.csv`
+(age/sex) from the warp tree as `--covariates`.
+
+```{bash,eval=F}
+cd $WARP_PY
+for MAF in maf_05; do
+  MDIR=$([ "$MAF" = maf_05 ] && echo "$WARP_BASE" || echo "$WARP_BASE/$MAF")
+  for LAB in hb creatinine bilirubin bicarbonate platelets; do
+    mkdir -p $MDIR/subpheno/${LAB}_out
+    python3 -m warpedlmm \
+      $MDIR/subpheno/${LAB}.bed \
+      $MDIR/subpheno/${LAB}_clean.fam \
+      --covariates $MDIR/multi_column_covar.csv \
+      --k0-snp-file $MDIR/subpheno/${LAB}_ld.bed \
+      --output_directory $MDIR/subpheno/${LAB}_out \
+      --save --random_restarts 5
+  done
+done
+```
+
+---
+
+# 6. Plot + annotate
+
+**Arm A** — already done inside the §5 loop: `gwas_plots_subpheno.R` wrote the `sig_snps_*` /
+`sug_snps_*` / `lambda_*` tables (Manhattan/QQ intentionally off — `MAKE_PLOTS <- FALSE`), and
+`annotate_fastlmm_covar.R` wrote `full_annotation_covar.tsv` per component into
+`subpheno/<component>_out/`. Nothing further to run here. If a Manhattan/QQ is needed later for one
+component, set `MAKE_PLOTS <- TRUE` and re-run `gwas_plots_subpheno.R` on that `testing*` table (or
+run the original `gwas_plots_hg_updated.R` — identical aesthetics).
+
+**Arm B** — run the warped plotter once per MAF dir (auto-discovers `gwas_results.feather` under
+`subpheno/*_out/`), then the position-based annotation block
+(`imputation_1000G_warpedLMM.Rmd` §Annotation) with `model_dirs` pointed at the `subpheno/*_out`
+dirs → `full_annotation.tsv` per lab.
+
+```{bash,eval=F}
+for MAF in maf_05; do
+  MDIR=$([ "$MAF" = maf_05 ] && echo "$WARP_BASE" || echo "$WARP_BASE/$MAF")
+  cd "$MDIR/subpheno"
+  Rscript $SCRIPTS/gwas_plots_warped_updated_framework.R
+done
+# then the §Annotation R block with model_dirs = list.dirs("subpheno", recursive=FALSE) matching *_out
+```
+
+Pull the small `full_annotation*.tsv` per phenotype back to
+`drafts/severity_subphenotypes/gwas_out/<arm>/<phenotype>/` for the local comparison.
+
+---
+
+# 7. New-vs-overlapping with the main severity scan (local)
+
+Adapts the HB Rmd §7 idiom. For each sub-phenotype, join its hit table to the **main severity scan**
+(`Figures/1000g/full_annotation_covar.tsv`) and classify each hit as **overlapping** the main scan or
+**new**. One workbook, one sheet per phenotype. No significance verdicts — discovery framing (Ernest).
+Arm A joins on rsID (fastLMM has rsIDs); Arm B joins on `Chr:ChrPos` (warped is position-only). For
+Arm B also cross-reference the parasitaemia warped leads (`Figures/1000g_para/`).
+
+```{R,eval=F}
+library(tidyverse)
+MAIN <- "Figures/1000g/full_annotation_covar.tsv"          # main severity (fastLMM) leads
+OUT  <- "drafts/severity_subphenotypes/gwas_out"
+
+main <- read_tsv(MAIN, show_col_types = FALSE) %>%
+  distinct(rsID, .keep_all = TRUE) %>% transmute(rsID, main_gene = label, main_P = PValue)
+
+classify_A <- function(comp) {
+  f <- file.path(OUT, "fastLMM", comp, "full_annotation_covar.tsv")
+  if (!file.exists(f)) return(NULL)
+  read_tsv(f, show_col_types = FALSE) %>% distinct(rsID, .keep_all = TRUE) %>%
+    left_join(main, by = "rsID") %>%
+    transmute(phenotype = comp, rsID, gene = label, P = PValue, EffectSize,
+              status = if_else(is.na(main_P), "new", "overlapping"))
+}
+bind_rows(lapply(c("jaundice","hyperparasit","aki_renal","acidosis","resp_distress","shock","anaemia"),
+                 classify_A)) %>%
+  arrange(phenotype, P) %>%
+  write_tsv(file.path(OUT, "subpheno_hits_new_vs_overlap.tsv"))
+# (write to .xlsx with one sheet per phenotype for the supplement)
+```
+
+---
+
+# 8. Downstream (per Ernest)
+
+- **Locus-zoom small-multiples** around each main-scan lead locus, across the component phenotypes —
+  showing the signal even where non-significant. Use the per-phenotype `gwas_results.feather` /
+  fastLMM result tables restricted to ±250 kb of each main lead.
+- **Optional:** co-localisation of component scans vs the main scan (and the parasite paper's loci);
+  heritability comparison main-composite vs each component.
+- **Supplementary note** (methods sentence + tables), mirroring `HB_carrier_sensitivity_note.md`.
+
+# Notes / open items
+- Confirm the fastLMM wrapper I/O contract (CONFIRM #3) before the Arm-A loop.
+- Anaemia binary is underpowered (12 severe) — report it, but the **continuous Hb** scan (Arm B) is
+  the primary anaemia test. Same logic makes bilirubin/bicarbonate the continuous complements to the
+  jaundice/acidosis binaries.
+- `data_sws`-sourced flags (QDM arm) — courtesy sign-off from M. Grigg on using the surveillance data
+  in the paper (flagged in the plan).
